@@ -114,6 +114,11 @@ NIGHT_SRC_CAM, NIGHT_SRC_MOTION, NIGHT_SRC_FX = 0x01, 0x02, 0x04
 PIN_LED_WHITE, PIN_LED_RING = 44, 45
 
 POWER_BOOT_HOLD_MS = 120 * 1000
+POWER_WAKE_HOLD_MS = 30 * 1000       # 0.33: boot hold after a timed (RTC) wake
+POWER_MAX_AWAKE_MS = 30 * 60 * 1000  # 0.33: on battery, sleep anyway after this long
+POWER_LOW_BATT_PCT = 15
+POWER_LOW_BATT_MIN = 180
+POWER_BACKOFF_MS = 10 * 60 * 1000     # 0.33: no automatic sleep this long after a crash boot
 POWER_SLEEPNOW_GRACE_MS = 10 * 1000
 POWER_KEEPALIVE_MIN = 360
 POWER_IDLE_MIN_S = 20
@@ -149,7 +154,7 @@ RESET_REASONS = {               # bk_idk include/components/system.h
 CRASH_REASONS = {"watchdog", "nmi-wdt", "crash-assert"}
 RESCUE_AFTER = 3
 RESCUE_HEALTHY_MS = 90_000
-RESCUE_CMDS = ("rescue", "ota", "reboot", "wifi", "hook", "tok")
+RESCUE_CMDS = ("rescue", "ota", "reboot", "wifi", "hook", "tok", "crash", "log")
 
 
 def fw_version_from_source(default: str = "0.0.0-sim") -> str:
@@ -595,6 +600,11 @@ class Device:
         self.last_motion_ms = 0
         self.pend_boot = self.pend_ring = self.pend_motion = self.pend_test = self.pend_fx = False
         self.wake_pending = bool(wake_reason)
+        self.boot_hold_ms = POWER_WAKE_HOLD_MS if wake_reason == "rtc" else POWER_BOOT_HOLD_MS
+        self.quiet = wake_reason == "rtc"     # a timed wake that sees nobody: POWER_IDLE_MIN_S instead of `pwr idle`
+        self.awake_since_ms = now            # the awake cap counts from here: boot, a USB plug/unplug, a press, `pwr sleep on`
+        self.backoff_until_ms = now + POWER_BACKOFF_MS if boot_reason in CRASH_REASONS else 0
+        self.usb_last = self.usb
         self.last_hb_ms = now
         self.fx_running = False
         self.pir_count = self.pir_edges = self.pir_ignored = self.pir_missed = 0
@@ -834,11 +844,11 @@ class Device:
         if event == "boot":   # report_ex("boot", policy_json()): the policy pull result rides on the boot report
             extra = ',"policy":"%s","policy_rev":"%s"' % (self.policy_result, self.policy_rev) + extra
         return ('{"event":"%s","fw":"%s","ip":"%s","mv":%u,"light_mv":%u,"uptime_s":%u,"motion_count":%u,'
-                '"ring_count":%u,"pir_on":%u,"pir_sens":%u,"sd":"%s","batt_mv":%u,"batt_pct":%u,"usb":%u,"charging":%u,"sleep_min":%u,"wake_pir":%u%s}'
+                '"ring_count":%u,"pir_on":%u,"pir_sens":%u,"sd":"%s","batt_mv":%u,"batt_pct":%u,"usb":%u,"charging":%u,"sleep_min":%u,"wake_pir":%u,"reset":%u%s}'
                 % (event, self.fw, self.ip, self.adc_mv(9), self.light_read_mv(), self.uptime_ms() // 1000,
                    self.motion_count, self.ring_count, 1 if self.pir_on else 0, self.pir_sens, self.sd_health(),
                    bmv, self.batt_pct(bmv, chg), self.usb, 1 if chg else 0, sleep_min,
-                   1 if self.pwr_wake_pir and not self.low_batt else 0, extra))
+                   1 if self.pwr_wake_pir and not self.low_batt else 0, RESET_REASONS.get(self.boot_reason, 0xFF), extra))
 
     def report(self, event: str, extra: str = "") -> int:
         body = self.report_json(event, extra)
@@ -876,12 +886,96 @@ class Device:
             self.rescue_crashes = 0
             self.store.kv_set("db_crashes", "0")
 
+    def rescue_unclear(self) -> None:
+        """A failed OTA download: what rescue_clear() wiped stands again."""
+        crashes, forced = getattr(self, "cleared", (0, False))
+        if crashes:
+            self.rescue_crashes = crashes
+            self.store.kv_set("db_crashes", str(crashes))
+        if forced:
+            self.rescue_forced = True
+            self.store.kv_set("db_rescue", "1")
+
     def rescue_clear(self) -> None:
+        self.cleared = (self.rescue_crashes, self.rescue_forced)
         self.rescue_crashes = 0
         self.store.kv_set("db_crashes", "0")
         if self.rescue_forced:
             self.rescue_forced = False
             self.store.kv_set("db_rescue", "0")
+
+    # ------------------------------------------------------------ crash recorder (crashlog.c)
+    def crash_record(self, reason: int) -> None:
+        """bk_crash_record(): reason, call site, stack and the log tail go to flash (the store); the newer record wins."""
+        old = json.loads(self.store.kv_get("sim_crash") or "{}")
+        rec = {"seq": old.get("seq", 0) + 1, "fw": self.fw, "reason": reason, "task": "sim", "pc": 0x02012A80, "ra": 0x02012A84,
+               "sp": 0x28012340, "ms": self.uptime_ms(), "heap": 84920,
+               "stack": [0x02012A84, 0x02034560] + [0] * 62, "log": ramlog.tail(1199).decode(errors="replace")}
+        self.store.kv_set("sim_crash", json.dumps(rec))
+
+    def crash_load(self) -> Optional[dict]:
+        raw = self.store.kv_get("sim_crash") if self.store else None
+        return json.loads(raw) if raw else None
+
+    def crash_init(self) -> None:
+        self.crash_pending = False
+        rec = self.crash_load()
+        if rec and rec["seq"] > int(self.store.kv_get("db_crash_seen") or 0):
+            self.crash_pending = True
+            self.crash_print(rec, "NEW")
+
+    def crash_print(self, rec: dict, tag: str) -> None:
+        log.info('[crash] %s #%u fw %s reason 0x%x (%s) task "%s" at %u ms, heap %u B', tag, rec["seq"], rec["fw"], rec["reason"],
+                 "crash" if rec["reason"] == 0xE else "other", rec["task"], rec["ms"], rec["heap"])
+        log.info("[crash] pc 0x%08x ra 0x%08x sp 0x%08x (decode: tools/crashdecode.py with the app.nm of fw %s)", rec["pc"], rec["ra"],
+                 rec["sp"], rec["fw"])
+        for i in range(0, len(rec["stack"]), 8):
+            log.info("[crash] stack +%03x: %s", i * 4, " ".join("%08x" % w for w in rec["stack"][i:i + 8]))
+        log.info("[crash] log tail (%u bytes):", len(rec["log"]))
+        for line in rec["log"].splitlines():
+            log.info("[crash] | %s", line[:150])
+
+    def crash_post(self) -> None:
+        rec = self.crash_load()
+        if not getattr(self, "crash_pending", False) or not rec or not self.hook:
+            return
+        body = ('{"event":"crash","fw":"%s","c_fw":"%s","c_pc":"%08x","c_ra":"%08x","c_reason":%u,"c_task":"%s","c_seq":%u,"c_up_s":%u}'
+                % (self.fw, rec["fw"], rec["pc"], rec["ra"], rec["reason"], rec["task"], rec["seq"], rec["ms"] // 1000))
+        status = self.http_post_json(self.hook, body)
+        log.info("[crash] report -> %d", status)
+        with self.lock:
+            self.reports.append({"t": time.time(), "status": status, "json": json.loads(body)})
+            del self.reports[:-50]
+        if 200 <= status < 300:
+            self.store.kv_set("db_crash_seen", str(rec["seq"]))
+            self.crash_pending = False
+
+    def cmd_crash(self, argv: list[str], r: Reply) -> None:
+        sub = argv[1] if len(argv) >= 2 else "status"
+        rec = self.crash_load()
+        if sub == "clear":
+            self.store.kv_set("sim_crash", "")
+            self.store.kv_set("db_crash_seen", "0")
+            self.crash_pending = False
+            r.add("[crash] both record sectors erased\r\n")
+        elif sub == "dump":
+            if not rec:
+                r.add("[crash] no record\r\n")
+                return
+            self.crash_print(rec, "DUMP")
+            r.add("[crash] #%u written to the log: `log` or GET /log?t=TOKEN\r\n" % rec["seq"])
+        elif sub == "assert":
+            r.add("[crash] BK_ASSERT test in 0.5 s (counts as a crash reset: rescue mode after 3 in a row)\r\n")
+            self.reboot("crash-assert", REBOOT_DOWN_S)
+        elif sub == "status":
+            if not rec:
+                r.add("[crash] no record (a crash is recorded in flash: assert, illegal instruction, data abort; not a watchdog bite)\r\n")
+                return
+            r.add('[crash] #%u fw %s reason 0x%x (%s) task "%s" up %u s | pc 0x%08x ra 0x%08x sp 0x%08x | %s | `crash dump` = stack + log tail into the log\r\n'
+                  % (rec["seq"], rec["fw"], rec["reason"], "crash" if rec["reason"] == 0xE else "other", rec["task"], rec["ms"] // 1000,
+                     rec["pc"], rec["ra"], rec["sp"], "not reported yet" if getattr(self, "crash_pending", False) else "reported"))
+        else:
+            r.add("crash [status] | dump | clear | assert\r\n")
 
     def report_rescue(self) -> int:
         body = '{"event":"rescue","fw":"%s","ip":"%s","crashes":%u,"reset_reason":%u,"forced":%u}' % (
@@ -906,7 +1000,7 @@ class Device:
             self.reboot("crash-assert", REBOOT_DOWN_S)
         elif sub == "status":
             r.add("[rescue] %s | reset 0x%x | %u crash reset(s) in a row, rescue after %u | forced %s | fw %s up %u s ip %s"
-                  " | allowed in rescue: rescue ota reboot wifi hook tok\r\n" % (
+                  " | allowed in rescue: rescue ota reboot wifi hook tok crash log\r\n" % (
                       "RESCUE MODE" if self.rescue else "normal", self.rescue_reason, self.rescue_crashes, RESCUE_AFTER,
                       "on" if self.rescue_forced else "off", self.fw, self.uptime_ms() // 1000, self.ip))
         else:
@@ -937,6 +1031,8 @@ class Device:
         if now - self.last_ring_ms > RING_DEBOUNCE_MS:
             self.last_ring_ms = now
             self.ring_count += 1
+            self.quiet = False            # power_user_event(true): a press also restarts the awake cap
+            self.awake_since_ms = now
             self.activity()
             self.pend_fx = True
             if now - self.last_ring_report_ms > RING_REPORT_MS:
@@ -960,6 +1056,7 @@ class Device:
         self.last_motion_ms = now          # motion_cb()
         self.motion_count += 1
         self.pend_motion = True
+        self.quiet = False                 # power_user_event()
         self.activity()
         return "accepted"
 
@@ -1222,20 +1319,37 @@ class Device:
             self.sleep_at_ms = 0
             self.enter_sleep("sleepnow")
             return
-        if not self.pwr_sleep or self.uptime_ms() < POWER_BOOT_HOLD_MS:
+        if self.usb != self.usb_last:   # plug or unplug: a full idle period on the new supply
+            self.usb_last = self.usb
+            self.awake_since_ms = now
+            self.activity()
+        if getattr(self, "rescue", False):   # power_rescue_start(): the one rule of rescue mode
+            if not self.usb and not self.ota_running and now - self.last_activity_ms > POWER_MAX_AWAKE_MS:
+                self.enter_sleep("rescue idle", rtc_min=POWER_KEEPALIVE_MIN)
+            return
+        if not self.pwr_sleep or self.uptime_ms() < self.boot_hold_ms:
             return
         if self.usb and not self.pwr_force:
             return
-        if self.busy() or (now - self.last_activity_ms) // 1000 < self.pwr_idle_s:
+        if not self.usb and not self.ota_running and now - self.awake_since_ms > POWER_MAX_AWAKE_MS:
+            self.enter_sleep("max awake", min_minutes=POWER_LOW_BATT_MIN)   # whatever claims to be busy
+            return
+        if now < self.backoff_until_ms:
+            return
+        if self.busy() or (now - self.last_activity_ms) // 1000 < (POWER_IDLE_MIN_S if self.quiet else self.pwr_idle_s):
             return
         self.enter_sleep("idle %u s" % ((now - self.last_activity_ms) // 1000))
 
-    def enter_sleep(self, why: str) -> None:
+    def enter_sleep(self, why: str, min_minutes: int = 0, rtc_min: Optional[int] = None) -> None:
         if self.sleeping:
             return
         self.sleeping = True
         self.state = "asleep"
-        rtc_min, swhy = self.wake_interval()
+        if rtc_min is None:
+            rtc_min, swhy = self.wake_interval()
+            rtc_min = max(rtc_min, min_minutes)
+        else:
+            swhy = "rescue keepalive"
         log.info("[pwr] deep sleep (%s): amp off, LEDs off, camera closed, rails low, wifi stop; rtc wake in %u min (%s), "
                  "wake on button%s, usb plug, uart rx", why, rtc_min, swhy, ", pir" if self.pwr_wake_pir and not self.low_batt else "")
         self.cam_close()
@@ -1267,6 +1381,8 @@ class Device:
 
     def reboot(self, reason: str, down_s: float) -> None:
         """Drop everything for down_s simulated seconds, then boot with `reason`."""
+        if reason == "crash-assert":
+            self.crash_record(RESET_REASONS[reason])
         def run() -> None:
             time.sleep(0.15)                 # let the TCP reply out (the firmware waits 50 ms + closes)
             self.state = "rebooting"
@@ -1283,6 +1399,7 @@ class Device:
             self._load_settings()
             self._reset_runtime(reason, wake_reason)
             self.rescue_boot_check(reason)
+            self.crash_init()
             log.info("==== %s %s: hello from our own firmware ==== (reset 0x%x %s%s)", FW_NAME, self.fw,
                      RESET_REASONS.get(reason, 0xFF), reason, " wake=" + wake_reason if wake_reason else "")
             log.info("[night] boot blink (blue ring 150 ms)")
@@ -1307,6 +1424,7 @@ class Device:
                 log.info("[wifi] got ip %s", self.ip)
                 if self.rescue:                  # rescue.c report_task(): the only report in rescue mode
                     self.report_rescue()
+                    self.crash_post()
                     return
                 if not self.policy_fetched:      # policy_boot_fetch(): once per boot, before the boot report
                     self.policy_fetched = True
@@ -1326,6 +1444,7 @@ class Device:
                     if self.pend_boot:
                         self.pend_boot = False
                         self.report("boot")
+                        self.crash_post()
                         self.last_hb_ms = self.clock.now_ms()
                     if self.pend_fx:
                         self.pend_fx = False
@@ -1369,8 +1488,8 @@ class Device:
         handler = self.COMMANDS.get(argv[0])
         if handler is None or (allow is not None and argv[0] not in allow):
             return "unknown", ""
-        if getattr(self, "rescue", False) and argv[0] not in RESCUE_CMDS:
-            return "ok", "[rescue] `%s` is not available in rescue mode (rescue ota reboot wifi hook tok)\r\n" % argv[0]
+        if getattr(self, "rescue", False) and argv[0] not in RESCUE_CMDS and argv[0] != "sim":   # `sim` is the test rig, not the firmware
+            return "ok", "[rescue] `%s` is not available in rescue mode (rescue ota reboot wifi hook tok crash log)\r\n" % argv[0]
         r = Reply()
         try:
             handler(self, argv, r)
@@ -1417,6 +1536,9 @@ class Device:
     # ---- wifi / hook / ota / tok
     def cmd_wifi(self, argv: list[str], r: Reply) -> None:
         if len(argv) >= 4 and argv[1] == "set":
+            if len(argv[2]) > 32 or len(argv[3]) > 64:   # WIFI_SSID_STR_LEN 33, WIFI_PASSWORD_LEN 65
+                r.add("[wifi] refused: SSID or password too long\r\n")
+                return
             self.ssid = argv[2]
             self.store.kv_set("db_ssid", argv[2])
             self.store.kv_set("db_pass", argv[3])
@@ -1451,14 +1573,20 @@ class Device:
             log.info("ota http://HOST:PORT/app_pack.rbl")
             return
         if not self.got_ip:
-            log.info("[ota] no network")
+            r.add("[ota] no network\r\n")
             return
-        url = argv[1][:159]
+        if self.ota_running:
+            r.add("[ota] already running: %s\r\n" % self.ota_url)
+            return
+        if not self.usb and self.batt_pct(self.power_batt_mv(), False) < POWER_LOW_BATT_PCT:
+            r.add("[ota] refused: battery too low without USB power (no rollback after a brownout)\r\n")
+            return
+        if len(argv[1]) > 159:
+            r.add("[ota] refused: URL longer than 159 characters\r\n")
+            return
+        url = self.ota_url = argv[1]
         self.rescue_clear()   # rescue.c: the new image starts with a clean crash count
         log.info("[ota] downloading %s", url)
-        if self.ota_running:
-            log.info("[ota] thread failed -1")
-            return
         self.ota_running = True
 
         def run() -> None:
@@ -1477,6 +1605,8 @@ class Device:
             if ret == 0 and (size == 0 or not path.endswith(".rbl")):
                 ret = -3
             log.info("[ota] result %d%s", ret, " (rebooting)" if ret == 0 else "")
+            if ret != 0:
+                self.rescue_unclear()
             self.ota_running = False
             if ret == 0:
                 m = re.search(r"doorbell-fw_([0-9A-Za-z.+-]+)_app_pack\.rbl$", path)
@@ -1490,7 +1620,10 @@ class Device:
 
     def cmd_tok(self, argv: list[str], r: Reply) -> None:
         if len(argv) >= 3 and argv[1] == "set":
-            self.token = argv[2][:47]
+            if len(argv[2]) > 47:   # a cut-off token would deny every later command
+                r.add("[tok] refused: longer than 47 characters\r\n")
+                return
+            self.token = argv[2]
             self.store.kv_set("db_token", self.token)
             log.info("[tok] token set (%u chars); TCP channel active after reboot", len(self.token))
         elif len(argv) >= 2 and argv[1] == "clear":
@@ -1622,16 +1755,16 @@ class Device:
         if len(argv) < 2 or argv[1] == "status":
             adc = self.adc_mv(self.pwr_bchan)
             mv = adc * self.pwr_bratio // 100
-            hold = (POWER_BOOT_HOLD_MS - self.uptime_ms()) // 1000 if self.uptime_ms() < POWER_BOOT_HOLD_MS else 0
+            hold = (self.boot_hold_ms - self.uptime_ms()) // 1000 if self.uptime_ms() < self.boot_hold_ms else 0
             nxt, why = self.wake_interval()
-            r.add("[pwr] batt %u mV %u%% (adc%u %u mV x%u.%02u) usb %d chg %d | sleep %s force %s idle %u s wake_pir %s%s snap_min %u"
-                  " | sched %s -> next %u min (%s) | up %u s hold %u s idle %u s busy %d%s | boot %s%s%s\r\n" % (
+            r.add("[pwr] batt %u mV %u%% (adc%u %u mV x%u.%02u) usb %d chg %d | sleep %s force %s idle %u s%s wake_pir %s%s snap_min %u"
+                  " | sched %s -> next %u min (%s) | up %u s hold %u s idle %u s busy %d%s | boot %s (0x%x)%s%s\r\n" % (
                       mv, self.batt_pct(mv, bool(self.charging)), self.pwr_bchan, adc, self.pwr_bratio // 100, self.pwr_bratio % 100,
                       self.usb, self.charging, "on" if self.pwr_sleep else "off", "on" if self.pwr_force else "off", self.pwr_idle_s,
-                      "on" if self.pwr_wake_pir else "off", " (FORCED OFF: battery)" if self.pwr_wake_pir and self.low_batt else "",
+                      " (timed wake: 20)" if self.quiet else "", "on" if self.pwr_wake_pir else "off", " (FORCED OFF: battery)" if self.pwr_wake_pir and self.low_batt else "",
                       self.pwr_snap_min, self.sched_str(), nxt, why, self.uptime_ms() // 1000, hold,
                       (now - self.last_activity_ms) // 1000, int(self.busy()), " sleepnow pending" if self.sleep_at_ms else "",
-                      self.boot_reason, " wake=" if self.wake_reason else "", self.wake_reason))
+                      self.boot_reason, RESET_REASONS.get(self.boot_reason, 0xFF), " wake=" if self.wake_reason else "", self.wake_reason))
             return
         sub = argv[1]
         if sub == "sleep" and len(argv) >= 4 and argv[2] == "force" and onoff(argv[3]) is not None:
@@ -1639,12 +1772,14 @@ class Device:
             self.store.kv_set("db_pwr_force", "1" if self.pwr_force else "0")
             r.add("[pwr] sleep force %s (sleep even on USB)\r\n" % ("on" if self.pwr_force else "off"))
         elif sub == "sleep" and len(argv) >= 3 and onoff(argv[2]) is not None:
+            if onoff(argv[2]) and not self.pwr_sleep:
+                self.awake_since_ms = now   # the awake cap does not count the time sleep was off
             self.pwr_sleep = bool(onoff(argv[2]))
             self.store.kv_set("db_pwr_sleep", "1" if self.pwr_sleep else "0")
             if not self.pwr_sleep:
                 self.sleep_at_ms = 0
             r.add("[pwr] automatic sleep %s%s\r\n" % ("on" if self.pwr_sleep else "off",
-                                                     " (first sleep after the 120 s boot hold)" if self.pwr_sleep and self.uptime_ms() < POWER_BOOT_HOLD_MS else ""))
+                                                     " (first sleep after the boot hold)" if self.pwr_sleep and self.uptime_ms() < self.boot_hold_ms else ""))
         elif sub == "idle" and len(argv) >= 3:
             v = max(POWER_IDLE_MIN_S, int(argv[2]) if argv[2].isdigit() else 0)
             self.pwr_idle_s = v
@@ -2226,6 +2361,7 @@ class Device:
         "talk": cmd_talk, "sd": cmd_sd,          # feat/talk, feat/sd
         "vol": cmd_vol, "log": cmd_log,          # fw 0.25 (policy.c)
         "rescue": cmd_rescue,                      # 0.28.1 (rescue.c)
+        "crash": cmd_crash,                        # 0.33.1 (crashlog.c)
         "sim": cmd_sim,                            # simulator only
     }
 
@@ -2427,6 +2563,9 @@ def handle_command_connection(dev: Device, cs: socket.socket, peer, control: boo
     except OSError:
         return
     if not raw:
+        return
+    if len(raw) >= TCP_LINE_MAX:   # filled the buffer: the command was cut
+        _send(cs, b"too long\n")
         return
     line = raw.decode(errors="replace")
     sp = line.find(" ")

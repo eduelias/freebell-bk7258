@@ -56,5 +56,6 @@ def test_report_json_has_the_firmware_fields():
     dev.sched_on, dev.day_start, dev.day_end, dev.day_min, dev.night_min, dev.pwr_snap_min = True, 7 * 60, 22 * 60, 15, 60, 0
     dev.pwr_wake_pir, dev.low_batt, dev.policy_result, dev.policy_rev = False, False, "none", ""
     dev.sd_auto, dev.sd = True, vdb.SdState()
+    dev.boot_reason = "power-on"
     sim_fields = set(re.findall(r'"([a-z_]+)":', dev.report_json("boot")))
     assert fw_fields - {"reason"} <= sim_fields, "report fields missing in the simulator: %s" % (fw_fields - sim_fields)

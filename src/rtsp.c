@@ -54,7 +54,7 @@
 #define RTSP_RX_MAX 1536                 /* one RTSP request, or one interleaved backchannel frame (<= 1.5 KB) */
 #define RTSP_TX_BUF 8192                 /* per-client staging buffer (TCP: ~5 packets per send) */
 #define RTSP_UDP_BASE_PORT 6970          /* server_port for UDP clients: base + 6 * slot + 2 * track */
-#define RTSP_SESSION_TIMEOUT_S 60        /* advertised; UDP sessions are dropped after it + 15 s without a request */
+#define RTSP_SESSION_TIMEOUT_S 60        /* advertised; UDP sessions and clients that are not playing are dropped after it + 15 s without a request */
 #define RTSP_PT 96                       /* H.264 (dynamic) */
 #define RTSP_MAX_NALS 24                 /* per access unit (SPS, PPS, slices; the encoder emits a handful) */
 #define RTSP_TRACKS 3
@@ -954,16 +954,20 @@ static int process_rx(rtsp_client_t *c)
 			return 0;
 		}
 		hl = end + 4 - c->rx;
+		end[2] = 0;   /* terminate the header block (keep one CRLF so hdr_find sees the last line): a body or a pipelined request is never searched for headers */
 		if ((v = hdr_find(c->rx, "Content-Length")))
 			cl = (int)os_strtoul(v, NULL, 10);
-		if (cl < 0 || hl + cl > (int)sizeof(c->rx) - 1) {
+		/* cl against the room left, never hl + cl: "Content-Length: 2147483647" wrapped the sum negative,
+		 * passed this check and the memmove below then copied ~2 GB (a crash from any LAN host, until 0.32) */
+		if (cl < 0 || cl > (int)sizeof(c->rx) - 1 - hl) {
 			c->rxlen = 0;
 			return -1;
 		}
 		total = hl + cl;
-		if (c->rxlen < total)
+		if (c->rxlen < total) {
+			end[2] = '\r';   /* body still on its way: leave the buffer as received */
 			return 0;
-		end[2] = 0;   /* terminate the header block (keep one CRLF so hdr_find sees the last line) */
+		}
 		if (handle_request(c, c->rx) < 0)
 			return -1;
 		os_memmove(c->rx, c->rx + total, c->rxlen - total);
@@ -1037,8 +1041,11 @@ static void client_task(beken_thread_arg_t arg)
 		for (i = 0; i < RTSP_TRACKS; i++)
 			if (c->trk[i].setup && c->trk[i].tcp)
 				udp_only = 0;
-		if (udp_only && c->session && now_ms() - c->last_rx_ms > (RTSP_SESSION_TIMEOUT_S + 15) * 1000U)
-			break;   /* UDP client went away without TEARDOWN */
+		/* A UDP client that went away without TEARDOWN, and (0.33) any client that is not playing: one
+		 * that connected and never sent a request, stopped after DESCRIBE or SETUP, or paused and left.
+		 * A slot counts as a viewer in app_power_busy(), so a dead one kept the device awake for good. */
+		if ((udp_only || !c->playing) && now_ms() - c->last_rx_ms > (RTSP_SESSION_TIMEOUT_S + 15) * 1000U)
+			break;
 	}
 
 	os_printf("[rtsp] #%u %s closed: %u frames %u KB lost %u udp_err %u | mic %u pkts lost %u | back %u pkts bad %u\r\n", c->idx, c->peer,

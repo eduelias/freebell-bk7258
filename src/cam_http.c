@@ -83,14 +83,17 @@ static void cam_http_client_task(beken_thread_arg_t arg)
 			     "Cache-Control: no-cache\r\nX-Settle-Ms: %u\r\nConnection: close\r\n\r\n", (unsigned)settle);
 		if (send_all(sock, hdr, n))
 			goto out;
-		for (;;) {
+		/* Ends after 10 s without a frame (0.33): the camera went to H.264 for a live viewer, or closed.
+		 * With nothing to send a closed peer is never noticed, and this thread kept cam_http_busy()
+		 * true, so the device stayed awake until some later request brought JPEG frames back. */
+		for (int idle = 0; idle < 5;) {
 			for (int w = 0; w < 200 && s_cam_seq == last; w++)   /* wait up to 2 s for a new frame */
 				rtos_delay_milliseconds(10);
-			if (s_cam_seq == last)
+			if (s_cam_seq == last || (n = cam_copy_latest(buf, CAM_BUF_MAX, &seq)) <= 0) {
+				idle++;
 				continue;
-			n = cam_copy_latest(buf, CAM_BUF_MAX, &seq);
-			if (n <= 0)
-				continue;
+			}
+			idle = 0;
 			last = seq;
 			int hl = snprintf(hdr, sizeof(hdr), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", n);
 			if (send_all(sock, hdr, hl) || send_all(sock, buf, n) || send_all(sock, "\r\n", 2))

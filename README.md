@@ -24,9 +24,12 @@ the two sections below before you flash anything.
   UART header, whatever is in flash ([docs/notes/flashing.md](docs/notes/flashing.md)). OTA has no
   rollback (the bootloader installs over the running image), so since 0.28.1 the firmware protects
   itself against a bad update: after **three crash or watchdog resets in a row** it starts in
-  **rescue mode** (Wi-Fi, the TCP channel and OTA only, a `rescue` webhook report) so a fixed image
-  can still go in over the air. It cannot help with a crash before the application starts or in the
-  Wi-Fi/OTA path itself; then the UART is the way back.
+  **rescue mode** (Wi-Fi, the TCP channel and OTA only, a `rescue` webhook report; awake 30 minutes per
+  wake or command, then asleep until the button, USB or 6 hours) so a fixed image can still go in over
+  the air. It cannot help with a crash before the application starts or in the
+  Wi-Fi/OTA path itself; then the UART is the way back. Since 0.33.1 a crash that the SDK catches (assert,
+  illegal instruction, data abort) is kept in flash with its call site and stack and can be read over the air
+  afterwards (`crash`, `tools/crashdecode.py --live`), so a UART is no longer needed to learn what crashed.
 - The board carries a **3.7 V Li-ion pack**: do not short it, do not run it with a swollen cell,
   unplug battery *and* USB before touching the header, and keep the device mains-free as designed.
 - Your stock dump contains **device-specific data** (Tuya licence, RF calibration, Wi-Fi
@@ -168,7 +171,8 @@ flash and survive OTA.
 | `hook` | `show` \| `set HOST:PORT/PATH` \| `test` \| `ring` \| `motion` | `db_hook` (unset) |
 | `tok` | `set SECRET` \| `clear` (disables TCP 2323) | token |
 | `ota` | `ota URL` (fetch `app_pack.rbl` over HTTP, install, reboot; clears the crash count) | |
-| `rescue` | `status` \| `on` (next boot in rescue mode) \| `off` (clear the crash count / leave rescue) \| `crash` (deliberate crash, for testing the protection). In rescue mode only `rescue`, `ota`, `reboot`, `wifi`, `hook`, `tok` run | `db_crashes`, `db_rescue` |
+| `crash` | `status` (the last crash kept in flash) \| `dump` (stack and log tail into the log) \| `clear` \| `assert` (a real `BK_ASSERT`, for testing). Decode with `tools/crashdecode.py --live`. Also runs in rescue mode | flash 0x3FA000/0x3FB000, `db_crash_seen` |
+| `rescue` | `status` \| `on` (next boot in rescue mode) \| `off` (clear the crash count / leave rescue) \| `crash` (deliberate crash, for testing the protection). In rescue mode only `rescue`, `ota`, `reboot`, `wifi`, `hook`, `tok`, `crash`, `log` run | `db_crashes`, `db_rescue` |
 | `sys` | `info` (fw, uptime, ip, heap, reset reason, light/battery mV) | |
 | `reboot` | reset the SoC; the ROM download window is reachable right after | |
 | `ring` | `test` \| `dark MV` \| `chan ADC` \| `fx on\|off` (chime + LEDs on a press) | `db_dark_mv` (1000), `db_light_chan`, fx on |
@@ -194,12 +198,14 @@ Report JSON (every event):
 ```json
 {"event":"ring","fw":"0.25.0","ip":"<device-ip>","mv":3068,"light_mv":812,"uptime_s":5121,
  "motion_count":4,"ring_count":1,"pir_on":1,"pir_sens":1,"batt_mv":3940,"batt_pct":78,"usb":0,"charging":0,
- "sleep_min":15,"wake_pir":1}
+ "sleep_min":15,"wake_pir":1,"reset":4}
 ```
 
 plus `"reason":"button|pir|usb|uart|rtc|gpioNN"` on `wake`, and `"policy":"applied|none|error","policy_rev":"<rev>"`
 on `boot` (the result of the policy pull, see below). `sleep_min` is the RTC interval the next sleep
-will use; `wake_pir` is the effective PIR wake (0 when the battery derating forced it off).
+will use; `wake_pir` is the effective PIR wake (0 when the battery derating forced it off); `reset` is
+the SDK reset reason of this boot (0 power-on, 1 reboot, 3/4 deep-sleep wake by GPIO/RTC, 0x10 NMI
+watchdog; crash codes hold automatic sleep off for 10 minutes).
 
 ### HTTP and RTSP endpoints
 

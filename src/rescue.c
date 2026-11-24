@@ -6,8 +6,10 @@
  * boot that runs RESCUE_HEALTHY_MS (or reaches a normal deep sleep) clears it, and after RESCUE_AFTER crash
  * resets in a row the firmware starts in rescue mode: Wi-Fi, the token-protected TCP channel and the OTA
  * client only, a "rescue" webhook report, and only the commands that need nothing else (RESCUE_CMDS). The
- * camera, audio, microSD, PIR, night light, RTSP, policy and deep sleep stay off, so a bug in any of them
- * cannot crash it again; a fixed image goes in with `ota URL`.
+ * camera, audio, microSD, PIR, night light, RTSP and policy stay off, so a bug in any of them cannot crash
+ * it again; a fixed image goes in with `ota URL`. Since 0.33 it sleeps: 30 minutes after the wake or the
+ * last command it deep-sleeps until the button, a USB plug or the 6-hour keepalive, and every wake sends
+ * the "rescue" report again (before, a boot-crash bug on battery ended with an empty pack).
  *
  * What it cannot cover: a crash before user_app_main() (SDK init, Wi-Fi driver), in the Wi-Fi/TCP/OTA path
  * itself, or on CPU1/CPU2 only. Faults on CPU0 reboot through the SDK trap handler with a crash reset reason;
@@ -22,13 +24,17 @@
 #define RESCUE_AFTER 3
 #define RESCUE_HEALTHY_MS (90 * 1000)
 
-static const char *const RESCUE_CMDS[] = {"rescue", "ota", "reboot", "wifi", "hook", "tok"};
+static const char *const RESCUE_CMDS[] = {"rescue", "ota", "reboot", "wifi", "hook", "tok", "crash", "log"};
 
 static bool s_active, s_forced, s_healthy;
 static void report_task(beken_thread_arg_t arg);
 static uint32_t s_crashes, s_reason;
+static uint32_t s_cleared_crashes;   /* what the last rescue_clear() wiped, for rescue_unclear() */
+static bool s_cleared_forced;
 
-static bool is_crash(uint32_t r)
+/* The one list of crash-type reset codes (power.c uses it for its sleep backoff). On this build a
+ * watchdog bite arrives as NMI_WDT; a supply dip that no handler announced reads as power-on. */
+bool rescue_is_crash(uint32_t r)
 {
 	return r == RESET_SOURCE_WATCHDOG || r == RESET_SOURCE_NMI_WDT ||
 	       (r >= RESET_SOURCE_CRASH_ILLEGAL_JUMP && r <= RESET_SOURCE_CRASH_ASSERT) ||
@@ -55,7 +61,7 @@ bool rescue_boot_check(void)
 {
 	s_reason = bk_misc_get_reset_reason();
 	s_crashes = kv_u32(KV_CRASHES);
-	if (is_crash(s_reason))
+	if (rescue_is_crash(s_reason))
 		kv_put_u32(KV_CRASHES, ++s_crashes);
 	s_forced = kv_u32(KV_RESCUE) == 1;
 	s_active = s_forced || s_crashes >= RESCUE_AFTER;
@@ -99,11 +105,27 @@ void rescue_tick(void)
 /* Before an OTA download and on `rescue off`: the next image starts with a clean slate. */
 void rescue_clear(void)
 {
+	s_cleared_crashes = s_crashes;
+	s_cleared_forced = s_forced;
 	s_crashes = 0;
 	kv_put_u32(KV_CRASHES, 0);
 	if (s_forced) {
 		s_forced = false;
 		kv_put_u32(KV_RESCUE, 0);
+	}
+}
+
+/* A failed OTA download: nothing was installed, so what rescue_clear() wiped stands again. Without it a
+ * wrong URL typed in rescue mode ended rescue mode at the next wake (0.33 lets rescue mode sleep). */
+void rescue_unclear(void)
+{
+	if (s_cleared_crashes) {
+		s_crashes = s_cleared_crashes;
+		kv_put_u32(KV_CRASHES, s_crashes);
+	}
+	if (s_cleared_forced) {
+		s_forced = true;
+		kv_put_u32(KV_RESCUE, 1);
 	}
 }
 
@@ -128,6 +150,7 @@ void rescue_start(void)
 	net_load_settings();
 	cmd_init();
 	net_start_events(false);   /* netif/Wi-Fi callbacks only: no button, no PIR */
+	power_rescue_start();      /* the sleep task alone: 30 min awake per wake or command */
 	cmd_start_tcp();
 	{
 		beken_thread_t t;
@@ -147,6 +170,7 @@ static void report_task(beken_thread_arg_t arg)
 	snprintf(json, sizeof(json), "{\"event\":\"rescue\",\"fw\":\"" FW_VERSION "\",\"ip\":\"%s\",\"crashes\":%u,"
 		 "\"reset_reason\":%u,\"forced\":%u}", s_ip, s_crashes, s_reason, s_forced ? 1u : 0u);
 	os_printf("[rescue] report -> %d\r\n", net_post(json));
+	crashlog_post();   /* what crashed, once (the record is in flash) */
 	rtos_delete_thread(NULL);
 }
 
@@ -175,7 +199,7 @@ void cli_rescue_cmd(CLI_ARGS)
 		rtos_create_thread(&t, BEKEN_APPLICATION_PRIORITY, "crashtest", crash_task, 1024, NULL);
 	} else if (argc < 2 || os_strcmp(argv[1], "status") == 0) {
 		REPLY("[rescue] %s | reset 0x%x | %u crash reset(s) in a row, rescue after %u | forced %s | fw " FW_VERSION
-		      " up %u s ip %s | allowed in rescue: rescue ota reboot wifi hook tok\r\n",
+		      " up %u s ip %s | allowed in rescue: rescue ota reboot wifi hook tok crash log\r\n",
 		      s_active ? "RESCUE MODE" : "normal", s_reason, s_crashes, RESCUE_AFTER, s_forced ? "on" : "off",
 		      rtos_get_time() / 1000, s_ip);
 	} else {

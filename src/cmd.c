@@ -190,7 +190,10 @@ static void tcp_cmd_task(beken_thread_arg_t arg)
 			continue;
 		setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		n = recv(cs, line, sizeof(line) - 1, 0);
-		if (n > 0) {
+		if (n >= (int)sizeof(line) - 1) {   /* filled the buffer: the command was cut (a long `ota` URL arrived short) */
+			os_printf("[tcp] line too long\r\n");
+			send(cs, "too long\n", 9, 0);
+		} else if (n > 0) {
 			line[n] = 0;
 			cmd = os_strchr(line, ' ');
 			if (!s_token[0] || !cmd || os_strncmp(line, s_token, cmd - line) != 0
@@ -220,6 +223,10 @@ static void tcp_cmd_task(beken_thread_arg_t arg)
 static void cli_tok_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
 {
 	if (argc >= 3 && os_strcmp(argv[1], "set") == 0) {
+		if (os_strlen(argv[2]) >= sizeof(s_token)) {   /* a cut-off token would deny every later command (UART only) */
+			REPLY("[tok] refused: longer than %u characters\r\n", (unsigned)sizeof(s_token) - 1);
+			return;
+		}
 		os_strlcpy(s_token, argv[2], sizeof(s_token));
 		kv_set_str(KV_TOKEN, s_token);
 		os_printf("[tok] token set (%u chars); TCP channel active after reboot\r\n", os_strlen(s_token));
@@ -278,6 +285,7 @@ static const struct cli_command s_doorbell_commands[] = {
 	{"pwr", "pwr status | sleep on|off | idle S | wake_pir on|off | snap_min M | sched ... | policy ... | sleepnow (battery, charger, deep sleep)", cli_pwr_cmd},
 	{"sd", "sd status | mount | umount | format | ls [DIR] | save [EVENT] | auto on|off | keep S | probe (microSD)", cli_sd_cmd},
 	{"vol", "vol [0-100] (speaker volume: chime and talk `gain auto`; KV)", cli_vol_cmd},
+	{"crash", "crash [status] | dump | clear | assert | slots | testwrite (the last crash kept in flash: reason, call site, stack, log tail)", cli_crash_cmd},
 	{"log", "log [N<=600] | stat (last N bytes of the RAM log; GET /log?t=TOKEN for all 8 KB)", cli_log_cmd},
 #endif
 #if defined(DOORBELL_AVDK) && (CONFIG_SYS_CPU0)

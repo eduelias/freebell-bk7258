@@ -1,0 +1,75 @@
+diff --git a/components/bk_system/reboot.c b/components/bk_system/reboot.c
+index fbe45f3e..c99f1de6 100644
+--- a/components/bk_system/reboot.c
++++ b/components/bk_system/reboot.c
+@@ -41,6 +41,14 @@ static uint32_t bk_get_return_address_value()
+ }
+ #endif
+ 
++/* doorbell-bk7258-fw: the application keeps the last crash (reason, call site, stack, log tail) in a spare
++ * flash sector, so the cause can be read over the air after the reboot. Weak: no-op without it. */
++__attribute__((weak)) void bk_crash_record(uint32_t reason, uint32_t pc, uint32_t ra, uint32_t sp)
++{
++}
++
++extern unsigned int arch_is_enter_exception(void);
++
+ void bk_reboot_ex(uint32_t reset_reason)
+ {
+ #if CONFIG_SYS_CPU0
+@@ -49,6 +57,11 @@ void bk_reboot_ex(uint32_t reset_reason)
+ 	{
+ 		entry_cnt++;
+ 
++		/* doorbell-bk7258-fw: BK_ASSERT() lands here (a trap already recorded itself in trap_handler) */
++		if (reset_reason >= RESET_SOURCE_CRASH_ILLEGAL_JUMP && reset_reason <= RESET_SOURCE_DEFAULT_EXCEPTION
++		    && !arch_is_enter_exception())
++			bk_crash_record(reset_reason, (uint32_t)__builtin_return_address(0), 0, 0);
++
+ 		if (reset_reason < RESET_SOURCE_UNKNOWN) {
+ 			bk_misc_set_reset_reason(reset_reason);
+ 		}
+diff --git a/middleware/arch/cm33/trap_base.c b/middleware/arch/cm33/trap_base.c
+index 73a852b5..229a9d28 100644
+--- a/middleware/arch/cm33/trap_base.c
++++ b/middleware/arch/cm33/trap_base.c
+@@ -66,6 +66,8 @@ static hook_func s_ble_dump_func = NULL;
+ 
+ volatile unsigned int g_enter_exception = 0;
+ 
++extern void bk_crash_record(uint32_t reason, uint32_t pc, uint32_t ra, uint32_t sp);   /* doorbell-bk7258-fw, components/bk_system/reboot.c */
++
+ 
+ static void rtos_dump_plat_memory(void) {
+     // Dump DTCM
+@@ -469,6 +471,10 @@ static void user_except_handler(uint32_t reset_reason, SAVED_CONTEXT *regs)
+             }
+         }
+ 
++#if CONFIG_SYS_CPU0
++        /* doorbell-bk7258-fw: record the crash (weak hook in components/bk_system/reboot.c) before the dumps */
++        bk_crash_record(reset_reason, regs->pc, regs->lr, regs->sp);
++#endif
+         bk_set_printf_sync(true);
+         dump_prologue();
+         arch_dump_cpu_registers(ECAUSE_ASSERT, regs);
+@@ -563,6 +569,19 @@ void user_except_handler_ex(uint32_t reset_reason, uint32_t lr, uint32_t sp)
+         /* Handled Trap */
+         g_enter_exception = 1;
+ 
++#if CONFIG_SYS_CPU0
++        {
++            /* doorbell-bk7258-fw: record the fault (weak hook in components/bk_system/reboot.c) before the dumps:
++             * the hardware-stacked frame is r0-r3, r12, lr, pc, xpsr, on the PSP when EXC_RETURN bit 2 is set */
++            uint32_t *frame = (lr & 4u) ? (uint32_t *)__get_PSP() : (uint32_t *)sp;
++
++            if (((uint32_t)frame & 3u) == 0 && (uint32_t)frame >= 0x20000000u && (uint32_t)frame < 0x70000000u)
++                bk_crash_record(reset_reason, frame[6], frame[5], (uint32_t)(frame + 8));
++            else
++                bk_crash_record(reset_reason, 0, lr, sp);
++        }
++#endif
++
+         BK_DUMP_OUT("build time => %s !\r\n", build_version); 
+ 
+         rtos_dump_system();
