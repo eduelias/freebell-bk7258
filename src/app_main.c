@@ -61,6 +61,7 @@ static void heartbeat_task(beken_thread_arg_t arg)
 #if (CONFIG_SYS_CPU0)
 		rescue_tick();   /* 90 s up: clear the crash count */
 		power_tick();    /* a sleep sequence that hangs: reboot */
+		sd_tick();       /* an SD job hung in the SDK: open the breaker */
 #endif
 		rtos_delay_milliseconds(30000);
 	}

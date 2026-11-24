@@ -34,6 +34,11 @@ bool sd_card_powered(void);
 /* For the report JSON ("sd"): "off" (automatic saves off), "nocard" (the detect switch says empty),
  * "fail" (the last mount or save failed and none succeeded since), else "ok". */
 const char *sd_health(void);
+/* 0.33.2: the breaker that stops a flaky card from being touched (sdcard.c; see `sd reset`). */
+uint32_t sd_crash_flags(void);              /* bit 0: card mounted/present/powered, bit 1: an SD job running (read by the crash recorder, no locks) */
+void sd_trip_for_crash(uint32_t seq);       /* crashlog.c at boot, before sd_init(): the last crash happened while the card was in use */
+void sd_tick(void);                         /* heartbeat task, 30 s: a job hung in the SDK opens the breaker */
+void sd_camera_power_cut(void);             /* camera.c, before the camera supply (shared with the card) drops: unmount first */
 /* power.c, before deep sleep: unmount + power the card off (blocks up to 4 s); no mounts after. */
 void sd_prepare_sleep(void);
 

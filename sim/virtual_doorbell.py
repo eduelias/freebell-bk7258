@@ -490,6 +490,10 @@ class SdState:
     fmt_token_ms: int = 0
     result: str = "mounted"
     fail_since: bool = False   # sdcard.c s_fail_since: the last mount/save failed, none succeeded since
+    tripped: bool = False      # 0.33.2 breaker (sdcard.c): automatic saves do not touch the card
+    trip_why: str = ""
+    chain_fails: int = 0       # automatic saves that gave up in a row
+    faulty: bool = False       # `sim sd fail`: mounts and saves fail
 
 
 class Device:
@@ -584,6 +588,11 @@ class Device:
         self.voc_starts = 0
         self.sd_auto = kv("db_sd_auto", "1") != "0"
         self.sd_keep_s = max(5, int(kv("db_sd_keep", "30")))
+        trip = kv("db_sd_trip", "0")                      # sd_init(): the breaker survives every wake
+        self.sd.tripped, self.sd.trip_why = trip != "0", trip if trip != "0" else ""
+        self.sd.chain_fails = int(kv("db_sd_fails", "0") or 0)
+        if self.sd.tripped and not self.sd.present:       # an empty slot at boot: whatever tripped it is gone
+            self.sd_untrip("slot empty at boot")
         self.hook = kv("db_hook", self.hook) or HOOK_DEFAULT
         stored_token = kv("db_token")
         if stored_token is not None and not self.args.token_from_cli:
@@ -909,7 +918,7 @@ class Device:
         """bk_crash_record(): reason, call site, stack and the log tail go to flash (the store); the newer record wins."""
         old = json.loads(self.store.kv_get("sim_crash") or "{}")
         rec = {"seq": old.get("seq", 0) + 1, "fw": self.fw, "reason": reason, "task": "sim", "pc": 0x02012A80, "ra": 0x02012A84,
-               "sp": 0x28012340, "ms": self.uptime_ms(), "heap": 84920,
+               "sp": 0x28012340, "ms": self.uptime_ms(), "heap": 84920, "flags": 1 if (self.sd.mounted and self.sd.present) else 0,
                "stack": [0x02012A84, 0x02034560] + [0] * 62, "log": ramlog.tail(1199).decode(errors="replace")}
         self.store.kv_set("sim_crash", json.dumps(rec))
 
@@ -923,12 +932,14 @@ class Device:
         if rec and rec["seq"] > int(self.store.kv_get("db_crash_seen") or 0):
             self.crash_pending = True
             self.crash_print(rec, "NEW")
+            if rec.get("flags", 0) & 1:      # sd_trip_for_crash(): died with the card in use
+                self.sd_trip("crash #%u while the card was in use" % rec["seq"])
 
     def crash_print(self, rec: dict, tag: str) -> None:
         log.info('[crash] %s #%u fw %s reason 0x%x (%s) task "%s" at %u ms, heap %u B', tag, rec["seq"], rec["fw"], rec["reason"],
                  "crash" if rec["reason"] == 0xE else "other", rec["task"], rec["ms"], rec["heap"])
-        log.info("[crash] pc 0x%08x ra 0x%08x sp 0x%08x (decode: tools/crashdecode.py with the app.nm of fw %s)", rec["pc"], rec["ra"],
-                 rec["sp"], rec["fw"])
+        log.info("[crash] pc 0x%08x ra 0x%08x sp 0x%08x flags 0x%x%s (decode: tools/crashdecode.py with the map of fw %s)", rec["pc"], rec["ra"],
+                 rec["sp"], rec.get("flags", 0), " SD-IN-USE" if rec.get("flags", 0) & 1 else "", rec["fw"])
         for i in range(0, len(rec["stack"]), 8):
             log.info("[crash] stack +%03x: %s", i * 4, " ".join("%08x" % w for w in rec["stack"][i:i + 8]))
         log.info("[crash] log tail (%u bytes):", len(rec["log"]))
@@ -939,8 +950,8 @@ class Device:
         rec = self.crash_load()
         if not getattr(self, "crash_pending", False) or not rec or not self.hook:
             return
-        body = ('{"event":"crash","fw":"%s","c_fw":"%s","c_pc":"%08x","c_ra":"%08x","c_reason":%u,"c_task":"%s","c_seq":%u,"c_up_s":%u}'
-                % (self.fw, rec["fw"], rec["pc"], rec["ra"], rec["reason"], rec["task"], rec["seq"], rec["ms"] // 1000))
+        body = ('{"event":"crash","fw":"%s","c_fw":"%s","c_pc":"%08x","c_ra":"%08x","c_reason":%u,"c_task":"%s","c_seq":%u,"c_up_s":%u,"c_sd":%u}'
+                % (self.fw, rec["fw"], rec["pc"], rec["ra"], rec["reason"], rec["task"], rec["seq"], rec["ms"] // 1000, rec.get("flags", 0) & 3))
         status = self.http_post_json(self.hook, body)
         log.info("[crash] report -> %d", status)
         with self.lock:
@@ -1290,19 +1301,56 @@ class Device:
             return "off"
         if not self.sd.present:
             return "nocard"
+        if self.sd.tripped:
+            return "tripped"
         return "fail" if self.sd.fail_since else "ok"
 
-    def sd_save(self, event: str) -> str:
-        if not self.sd.mounted:
+    SD_TRIP_FAILS = 2
+
+    def sd_trip(self, why: str) -> None:
+        if self.sd.tripped:
+            return
+        self.sd.tripped, self.sd.trip_why = True, why
+        self.store.kv_set("db_sd_trip", why)
+        log.info("[sd] BREAKER OPEN: %s. Automatic saves stop; `sd reset`, a manual mount/save that works, or card out and in closes it", why)
+
+    def sd_untrip(self, why: str) -> None:
+        if not self.sd.tripped and not self.sd.chain_fails:
+            return
+        self.sd.tripped, self.sd.trip_why, self.sd.chain_fails = False, "", 0
+        self.store.kv_set("db_sd_trip", "0")
+        self.store.kv_set("db_sd_fails", "0")
+        log.info("[sd] breaker closed: %s", why)
+
+    def sd_chain_failed(self) -> None:
+        self.sd.chain_fails += 1
+        self.store.kv_set("db_sd_fails", str(self.sd.chain_fails))
+        if self.sd.chain_fails >= self.SD_TRIP_FAILS:
+            self.sd_trip("%u saves gave up in a row" % self.sd.chain_fails)
+
+    def sd_save(self, event: str, automatic: bool = False) -> str:
+        if automatic and self.sd.tripped:     # sd_autosave(): the card is not touched
+            self.sd.drop += 1
+            return "drop %s: breaker open" % event
+        if not self.sd.mounted or self.sd.faulty:
             self.sd.fail += 1
             if self.sd.present:
                 self.sd.fail_since = True
-            return "not mounted"
+            if automatic and self.sd.present:
+                self.sd_chain_failed()
+            return "not mounted" if not self.sd.mounted else "write failed"
         if not self.cam.jpeg:
             self.sd.fail += 1
             self.sd.fail_since = True
+            if automatic:
+                self.sd_chain_failed()
             return "no frame"
         self.sd.fail_since = False
+        if automatic and self.sd.chain_fails:
+            self.sd.chain_fails = 0
+            self.store.kv_set("db_sd_fails", "0")
+        if not automatic:
+            self.sd_untrip("manual save worked")
         name = "1:/doorbell/%s_%s.jpg" % (_dt.datetime.now().strftime("%Y%m%d_%H%M%S"), event)
         self.sd.files.append((name, len(self.cam.jpeg)))
         self.sd.saved += 1
@@ -1453,13 +1501,13 @@ class Device:
                         self.pend_ring = False
                         self.report("ring")
                         if self.sd_auto:
-                            log.info("[sd] auto-save ring: %s", self.sd_save("ring"))
+                            log.info("[sd] auto-save ring: %s", self.sd_save("ring", True))
                     if self.got_ip and self.pend_motion:
                         self.pend_motion = False
                         self.night_on_motion()
                         self.report("motion")
                         if self.sd_auto:
-                            log.info("[sd] auto-save motion: %s", self.sd_save("motion"))
+                            log.info("[sd] auto-save motion: %s", self.sd_save("motion", True))
                     if self.got_ip and self.wake_pending:
                         self.wake_pending = False
                         self.report("wake", ',"reason":"%s"' % self.wake_reason)
@@ -2224,9 +2272,19 @@ class Device:
             r.add("[sd]  card %s %s cap %u MB free %u MB auto %s saved %u fail %u drop %u last %s\r\n" % (
                 "present" if sd.present else "absent", "mounted" if sd.mounted else "unmounted", sd.cap_mb, sd.free_mb,
                 "on" if self.sd_auto else "off", sd.saved, sd.fail, sd.drop, sd.last_file or "-"))
+            if sd.tripped or sd.chain_fails:
+                r.add("[sd] BREAKER %s%s (gave up in a row: %u of %u; `sd reset` closes it)\r\n" % (
+                    "OPEN: " if sd.tripped else "closed", sd.trip_why, sd.chain_fails, self.SD_TRIP_FAILS))
             r.add("[sd] pins 2/3/4 pwr 6 time %s (sim, ntp 1/1 pool.ntp.org tz 0): %s\r\n" % (ts, sd.result))
+        elif sub == "reset":
+            was = sd.tripped or sd.chain_fails
+            self.sd_untrip("`sd reset`")
+            sd.fail_since = False
+            r.add("[sd] breaker closed: automatic saves may touch the card again\r\n" if was else "[sd] breaker was closed already\r\n")
         elif sub == "mount":
-            sd.mounted = sd.present
+            sd.mounted = sd.present and not sd.faulty
+            if sd.mounted:
+                self.sd_untrip("manual mount worked")
             sd.result = "mounted %u MB" % sd.cap_mb if sd.mounted else "no card"
             r.add("[sd] %s\r\n" % sd.result)
         elif sub == "umount":
@@ -2284,7 +2342,12 @@ class Device:
                 before = self.ring_count
                 self.press()
                 r.add("[sim] button pressed: ring_count %u%s\r\n" % (self.ring_count, "" if self.ring_count != before else " (debounced, 0.8 s)"))
+        elif sub == "sd" and arg in ("fail", "ok"):     # fault injection: mounts and saves fail (a flaky slot)
+            self.sd.faulty = arg == "fail"
+            r.add("[sim] sd %s\r\n" % ("faulty: mounts and saves fail" if self.sd.faulty else "healthy again"))
         elif sub == "card" and arg in ("in", "out"):   # sdcard.c: detect switch; out while mounted = sd_cd_watch()
+            if arg == "in" and not self.sd.present and self.sd.tripped:   # sd_cd_watch(): taken out and put back
+                self.sd_untrip("card out and in")
             self.sd.present = arg == "in"
             if not self.sd.present and self.sd.mounted:
                 self.sd.mounted = False
@@ -2350,7 +2413,7 @@ class Device:
                       self.args.http_port, self.args.sim_port, self.rtsp_port, " (ffmpeg)" if self.rtsp.running() else "",
                       "Pillow" if HAVE_PIL else "mosaic"))
         else:
-            r.add("sim press | motion | card in|out | light MV | batt MV | usb on|off | charging on|off | time SPEED | heartbeat | wake [REASON]"
+            r.add("sim press | motion | card in|out | sd fail|ok | light MV | batt MV | usb on|off | charging on|off | time SPEED | heartbeat | wake [REASON]"
                   " | status | help   (curl http://IP:%d/sim/press)\r\n" % self.args.http_port)
 
     COMMANDS: dict[str, Callable[["Device", list, Reply], None]] = {

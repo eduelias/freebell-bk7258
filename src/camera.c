@@ -212,6 +212,8 @@ void cam_rails(int on)
 static void cam_power(int on)   /* s_cam_off_ms / s_cam_open_ms live with the settle state above */
 {
 	static const int pins[] = {BOARD_PIN_CAM_PWR, BOARD_PIN_CAM_LDO};
+	if (!on)
+		sd_camera_power_cut();   /* the card shares this supply: unmount it before it loses power mid-I/O (0.33.2) */
 	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
 		pin_configure(pins[i], GPIO_OUTPUT_ENABLE, GPIO_PULL_DISABLE);
 		if (on) bk_gpio_set_output_high(pins[i]); else bk_gpio_set_output_low(pins[i]);

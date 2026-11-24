@@ -20,7 +20,7 @@
                                       * partition table (bk_flash_partition_write_perm_check_by_addr), so these cannot be
                                       * sectors in free space. */
 #define CRASH_SLOT_B     0x3FB000u
-#define CRASH_MAGIC      0x43524153u /* "CRAS" */
+#define CRASH_MAGIC      0x43524132u /* "CRA2": 0.33.2 added the flags word (an older record is simply not valid) */
 #define CRASH_STACK_WORDS 64
 #define CRASH_LOG_BYTES  1200
 #define KV_SEEN          "db_crash_seen"
@@ -30,6 +30,7 @@ typedef struct {
 	uint32_t seq;
 	uint32_t crc;          /* CRC-32 of every byte after this field */
 	uint32_t reason, pc, ra, sp, tick_ms, free_heap;
+	uint32_t flags;        /* sd_crash_flags() at the crash: bit 0 card in use, bit 1 SD job running */
 	char fw[12];
 	char task[16];
 	uint32_t n_stack;
@@ -88,6 +89,7 @@ void bk_crash_record(uint32_t reason, uint32_t pc, uint32_t ra, uint32_t sp)
 	r->sp = sp;
 	r->tick_ms = rtos_get_time();
 	r->free_heap = (uint32_t)rtos_get_free_heap_size();
+	r->flags = sd_crash_flags();
 	os_strlcpy(r->fw, FW_VERSION, sizeof(r->fw));
 	os_strlcpy(r->task, pcTaskGetName(NULL), sizeof(r->task));
 	if ((sp & 3u) == 0 && sp >= 0x20000000u && sp < 0x70000000u) {
@@ -129,8 +131,8 @@ static void print_rec(const char *tag)
 
 	os_printf("[crash] %s #%u fw %s reason 0x%x (%s) task \"%s\" at %u ms, heap %u B\r\n", tag, s_rec.seq, s_rec.fw,
 		  s_rec.reason, reset_reason_str(s_rec.reason), s_rec.task, s_rec.tick_ms, s_rec.free_heap);
-	os_printf("[crash] pc 0x%08x ra 0x%08x sp 0x%08x (decode: tools/crashdecode.py with the app.nm of fw %s)\r\n",
-		  s_rec.pc, s_rec.ra, s_rec.sp, s_rec.fw);
+	os_printf("[crash] pc 0x%08x ra 0x%08x sp 0x%08x flags 0x%x%s (decode: tools/crashdecode.py with the map of fw %s)\r\n",
+		  s_rec.pc, s_rec.ra, s_rec.sp, s_rec.flags, (s_rec.flags & 1u) ? " SD-IN-USE" : "", s_rec.fw);
 	for (i = 0; i < s_rec.n_stack; i += 8) {
 		int l = snprintf(line, sizeof(line), "[crash] stack +%03x:", i * 4);
 		for (j = i; j < i + 8 && j < s_rec.n_stack; j++)
@@ -173,6 +175,8 @@ void crashlog_init(void)
 	if (load_newest() && s_seq > kv_seen()) {
 		s_pending = true;
 		print_rec("NEW");
+		if (s_rec.flags & 1u)   /* it died with the microSD card mounted, present or powered: stop automatic saves until `sd reset` */
+			sd_trip_for_crash(s_rec.seq);
 	}
 }
 
@@ -190,8 +194,8 @@ void crashlog_post(void)
 		return;
 	snprintf(json, sizeof(json),
 		 "{\"event\":\"crash\",\"fw\":\"" FW_VERSION "\",\"c_fw\":\"%s\",\"c_pc\":\"%08x\",\"c_ra\":\"%08x\","
-		 "\"c_reason\":%u,\"c_task\":\"%s\",\"c_seq\":%u,\"c_up_s\":%u}",
-		 s_rec.fw, s_rec.pc, s_rec.ra, s_rec.reason, s_rec.task, s_rec.seq, s_rec.tick_ms / 1000);
+		 "\"c_reason\":%u,\"c_task\":\"%s\",\"c_seq\":%u,\"c_up_s\":%u,\"c_sd\":%u}",
+		 s_rec.fw, s_rec.pc, s_rec.ra, s_rec.reason, s_rec.task, s_rec.seq, s_rec.tick_ms / 1000, s_rec.flags & 3u);
 	st = net_post(json);
 	os_printf("[crash] report -> %d\r\n", st);
 	if (st >= 200 && st < 300) {
@@ -254,9 +258,9 @@ void cli_crash_cmd(CLI_ARGS)
 			REPLY("[crash] no record (a crash is recorded in flash: assert, illegal instruction, data abort; not a watchdog bite)\r\n");
 			return;
 		}
-		REPLY("[crash] #%u fw %s reason 0x%x (%s) task \"%s\" up %u s | pc 0x%08x ra 0x%08x sp 0x%08x | %s | `crash dump` = stack + log tail into the log\r\n",
+		REPLY("[crash] #%u fw %s reason 0x%x (%s) task \"%s\" up %u s | pc 0x%08x ra 0x%08x sp 0x%08x | sd %u | %s | `crash dump` = stack + log tail into the log\r\n",
 		      s_rec.seq, s_rec.fw, s_rec.reason, reset_reason_str(s_rec.reason), s_rec.task, s_rec.tick_ms / 1000,
-		      s_rec.pc, s_rec.ra, s_rec.sp, s_pending ? "not reported yet" : "reported");
+		      s_rec.pc, s_rec.ra, s_rec.sp, s_rec.flags & 3u, s_pending ? "not reported yet" : "reported");
 	} else {
 		REPLY("crash [status] | dump | clear | assert | slots | testwrite\r\n");
 	}

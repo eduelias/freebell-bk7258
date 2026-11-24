@@ -4,6 +4,30 @@ Versions are the `FW_VERSION` in `src/version.h` (`project/main/app_main.c` befo
 report JSON and in `sys info`). Dates are 2026 unless stated; most of this was written between 2026-10-01 and
 2026-10-03.
 
+## 0.33.2
+The microSD slot is flaky, so the firmware now stops touching a card that keeps failing, and stays away from
+it when it could be what crashed the device. Nothing else changes; photos still go to the card while it works.
+
+- **Breaker** (`src/sdcard.c`). Two automatic saves that give up in a row (each is the whole retry chain of
+  four mounts), a crash while the card was in use, or an SD job hung in the SDK for 45 s open it. While it is
+  open a ring or motion event does not queue a job, open the camera, clock the SDIO bus or power-cycle
+  anything: it is a counted drop (`breaker open`). The reports say `"sd":"tripped"`. It is kept in KV
+  (`db_sd_trip`, `db_sd_fails`) because every deep-sleep wake is a fresh boot. It closes with `sd reset`,
+  a manual `sd mount` or `sd save` that works, a card taken out and put back, or a boot with an empty slot.
+- **A crash with the card in use opens it.** The crash record has a flags word (`sd_crash_flags()`: card
+  mounted, present or powered; an SD job running); at the next boot a new record with the bit set opens
+  the breaker (`BREAKER OPEN: crash #N while the card was in use`). The `crash` event carries `c_sd`.
+  Records written by 0.33.1 are not read any more (the record layout changed).
+- **The camera no longer pulls the card's supply from under it.** The card shares the camera supply, and
+  every camera close (a live view starting, a snapshot switching the mode, an RTSP release) cut it, also in
+  the middle of a FatFs write or an SDIO transfer, where the SDK has waits without a timeout. Before the
+  supply drops the card is now unmounted first; if an I/O is in flight and the file-system lock does not
+  come free within 2 s, the card is marked lost and dropped before its next use.
+- **`f_close` is checked.** The directory entry and the FAT are written there; a failure was ignored and the
+  save counted as done.
+- `sd status` shows the breaker line; `sd reset` closes it. The simulator models all of it
+  (`sim sd fail|ok`, `sim card in|out`) with `sim/tests/test_sd_breaker.py`.
+
 ## 0.33.1
 A crash can be read over the air. The doorbell crashed with reset code 0xe (a failed assert) five times in
 an evening and the cause was only on the UART, which is not worth a cable for a device that sits on a door.
