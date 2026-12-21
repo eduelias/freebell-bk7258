@@ -14,7 +14,7 @@ cd formal && lake build      # toolchain from lean-toolchain (elan installs it);
 | `RingRate.lean` | ring report rate limit, `src/net.c` | the first press after boot is reported; `now - last` is wrap-safe; at most one report per 10 s |
 | `Rescue.lean` | KV flags, `src/rescue.c` | `rescue on` + `rescue off` no longer leaves rescue forced; after a clear the next boot is normal; a failed OTA puts the flash back as it was; three crash resets enter rescue mode |
 | `BattPct.lean` | `batt_pct`, `src/power.c` | 0-100, monotone, at most 1 % per mV, charging only lowers it, for every mV up to 6600 |
-| `Civil.lean` | `sd_civil`, `src/sdcard.c` | valid dates and a round trip against a slow reference for every day a `uint32_t` epoch reaches; no `uint32_t` wrap |
+| `Civil.lean` | `wc_civil`, `src/wallclock.c` (also tested as C on the host: `sim/tests/test_wallclock.py`) | valid dates and a round trip against a slow reference for every day a `uint32_t` epoch reaches; no `uint32_t` wrap |
 
 Limits:
 

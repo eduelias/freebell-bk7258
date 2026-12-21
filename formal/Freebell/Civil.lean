@@ -1,6 +1,6 @@
 import Freebell.Util
 /-!
-# Epoch to date (`src/sdcard.c`, `sd_civil`; used for SD file names and FAT time stamps)
+# Epoch to date (`src/wallclock.c`, `wc_civil`; SD file names, FAT time stamps, the power schedule)
 
 Howard Hinnant's `civil_from_days` as the C code computes it on `uint32_t`. For every day a
 `uint32_t` second count can reach (`2^32 / 86400 < 49711`) no intermediate exceeds 2^32, so `Nat`

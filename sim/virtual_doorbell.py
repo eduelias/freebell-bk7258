@@ -125,6 +125,49 @@ POWER_IDLE_MIN_S = 20
 POWER_SNAP_MAX_MIN = 1440
 
 RTSP_MAX_CLIENTS = 3
+
+# src/wallclock.c: a POSIX TZ rule (CET-1CEST,M3.5.0,M10.5.0/3) or minutes east of UTC ("60")
+_TZ_HMS = r"[+-]?\d{1,3}(?::\d{1,2}(?::\d{1,2})?)?"
+_TZ_NAME = r"(?:[A-Za-z]{3,}|<[A-Za-z0-9+-]{3,}>)"
+_TZ_RULE = r",M(\d{1,2})\.([1-5])\.([0-6])(?:/(%s))?" % _TZ_HMS
+_TZ_RE = re.compile(r"^(%s)(%s)(?:(%s)(%s)?%s%s)?$" % (_TZ_NAME, _TZ_HMS, _TZ_NAME, _TZ_HMS, _TZ_RULE, _TZ_RULE))
+
+
+def _tz_secs(v: str) -> int:
+    sign = -1 if v.startswith("-") else 1
+    parts = [int(x) for x in v.lstrip("+-").split(":")] + [0, 0]
+    return sign * (parts[0] * 3600 + parts[1] * 60 + parts[2])
+
+
+def tz_offset_min(rule: str, utc: float) -> Optional[int]:
+    """Minutes east of UTC at `utc` under the rule, None when the rule is not valid (as wc_tz_parse)."""
+    if re.fullmatch(r"[+-]?\d{1,4}", rule):
+        n = int(rule)
+        return n if abs(n) <= 14 * 60 else None
+    m = _TZ_RE.match(rule)
+    if not m:
+        return None
+    std = -_tz_secs(m.group(2))
+    if not m.group(3):
+        return std // 60
+    dst = -_tz_secs(m.group(4)) if m.group(4) else std + 3600
+    rules = [(int(m.group(5)), int(m.group(6)), int(m.group(7)), _tz_secs(m.group(8)) if m.group(8) else 7200),
+             (int(m.group(9)), int(m.group(10)), int(m.group(11)), _tz_secs(m.group(12)) if m.group(12) else 7200)]
+    if not all(1 <= r[0] <= 12 for r in rules):
+        return None
+    y = _dt.datetime.fromtimestamp(utc + std, _dt.timezone.utc).year
+
+    def when(r, off):
+        mon, w, d, t = r
+        first = _dt.date(y, mon, 1)
+        day = first + _dt.timedelta(days=(d - (first.isoweekday() % 7)) % 7 + 7 * (w - 1))
+        while day.month != mon:
+            day -= _dt.timedelta(days=7)
+        return _dt.datetime(day.year, day.month, day.day, tzinfo=_dt.timezone.utc).timestamp() + t - off
+    start, end = when(rules[0], std), when(rules[1], dst)
+    on = (start <= utc < end) if start < end else (utc >= start or utc < end)
+    return (dst if on else std) // 60
+
 TALK_MAX_LIMIT_S = 120
 TALK_MAX_DEFAULT_S = 30
 TALK_MIC_MAX_S = 600
@@ -588,6 +631,7 @@ class Device:
         self.voc_starts = 0
         self.sd_auto = kv("db_sd_auto", "1") != "0"
         self.sd_keep_s = max(5, int(kv("db_sd_keep", "30")))
+        self.sd_tz = kv("db_sd_tz", "0") if tz_offset_min(kv("db_sd_tz", "0"), 0) is not None else "0"
         trip = kv("db_sd_trip", "0")                      # sd_init(): the breaker survives every wake
         self.sd.tripped, self.sd.trip_why = trip != "0", trip if trip != "0" else ""
         self.sd.chain_fails = int(kv("db_sd_fails", "0") or 0)
@@ -765,6 +809,13 @@ class Device:
                     run(fmt % ("on" if b else "off"), key, doc[key])
                 else:
                     same += 1
+        if doc.get("tz"):                               # policy.c 0.34: HA's zone as a POSIX rule
+            if tz_offset_min(str(doc["tz"]), 0) is None:
+                bad += 1
+            elif str(doc["tz"]) != self.sd_tz:
+                run("sd tz %s" % doc["tz"], "tz", doc["tz"])
+            else:
+                same += 1
         st, en, dm, nm, diff, any_ = self.day_start, self.day_end, self.day_min, self.night_min, False, False
         for key in ("day_start", "day_end"):
             if key in doc:
@@ -2276,7 +2327,8 @@ class Device:
             if sd.tripped or sd.chain_fails:
                 r.add("[sd] BREAKER %s%s (gave up in a row: %u of %u; `sd reset` closes it)\r\n" % (
                     "OPEN: " if sd.tripped else "closed", sd.trip_why, sd.chain_fails, self.SD_TRIP_FAILS))
-            r.add("[sd] pins 2/3/4 pwr 6 time %s (sim, ntp 1/1 pool.ntp.org tz 0): %s\r\n" % (ts, sd.result))
+            r.add("[sd] pins 2/3/4 pwr 6 time %s (sim, ntp 1/1 pool.ntp.org tz %s %+d min): %s\r\n" % (
+                ts, self.sd_tz, tz_offset_min(self.sd_tz, time.time()), sd.result))
         elif sub == "reset":
             was = sd.tripped or sd.chain_fails
             self.sd_untrip("`sd reset`")
@@ -2323,13 +2375,23 @@ class Device:
             self.sd_auto = argv[2] == "on"
             self.store.kv_set("db_sd_auto", "1" if self.sd_auto else "0")
             r.add("[sd] auto-save on ring/motion %s\r\n" % ("on" if self.sd_auto else "off"))
+        elif sub == "tz" and len(argv) >= 3:
+            if len(argv[2]) >= 48 or tz_offset_min(argv[2], time.time()) is None:
+                r.add("[sd] tz POSIX-RULE | MIN: e.g. CET-1CEST,M3.5.0,M10.5.0/3 (Amsterdam: the last line of the tzfile;"
+                      " POSIX counts west, CET-1 = UTC+1), or minutes east of UTC without daylight saving (60)\r\n")
+                return
+            self.sd_tz = argv[2]
+            self.store.kv_set("db_sd_tz", self.sd_tz)
+            off = tz_offset_min(self.sd_tz, time.time())
+            local = _dt.datetime.fromtimestamp(time.time() + off * 60, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            r.add("[sd] tz %s: now %+d min, local %s\r\n" % (self.sd_tz, off, local))
         elif sub == "keep" and len(argv) >= 3:
             self.sd_keep_s = max(5, int(argv[2]) if argv[2].isdigit() else 5)
             self.store.kv_set("db_sd_keep", str(self.sd_keep_s))
             r.add("[sd] keep %u s after the last save\r\n" % self.sd_keep_s)
         else:
             r.add("sd status | mount | umount [off] | format [TOKEN] | ls [DIR] [SKIP] | save [EVENT] | auto on|off | "
-                  "pwr PIN|none | pins 1|0 | power on|off | ntp HOST | tz MIN | time EPOCH | sync\r\n")
+                  "pwr PIN|none | pins 1|0 | power on|off | ntp HOST | tz RULE|MIN | time EPOCH | sync\r\n")
 
     # ---- sim controls
     def cmd_sim(self, argv: list[str], r: Reply) -> None:

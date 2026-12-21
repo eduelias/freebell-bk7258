@@ -19,6 +19,7 @@
 #include "pir.h"      /* pir_sens_get() */
 #include "night.h"    /* night_auto_get() */
 #include "sdcard.h"   /* sd_keep_get(), sd_auto_get(), app_net_up() */
+#include "wallclock.h"  /* wc_http_date(): the reply's Date header sets the clock */
 #include "aud_engine.h"  /* aud_spk_gain(): the effective DAC gain (vol or the raw override) */
 #include "audio_voc.h"   /* voc_set_spk_gain(): apply a volume change to a live RTSP audio session */
 #include "applog.h"   /* last: our own os_printf lines go to the ring too */
@@ -272,6 +273,12 @@ static int http_get(const char *url, char *body, int cap)
 		status = (int)os_strtoul(resp + 9, NULL, 10);
 		end = os_strstr(resp, "\r\n\r\n");
 		if (end) {
+			char *dh;
+			uint32_t epoch;
+			*end = 0;   /* search the header block only */
+			if (((dh = os_strstr(resp, "\r\nDate: ")) || (dh = os_strstr(resp, "\r\ndate: "))) && wc_http_date(dh + 8, &epoch))
+				sd_time_hint(epoch, "http");   /* HA's clock: right after every wake, also without SNTP */
+			*end = '\r';
 			n = len - (int)(end + 4 - resp);
 			if (n > cap - 1)
 				n = cap - 1;
@@ -389,11 +396,17 @@ static void apply_cmd(apply_stat_t *st, const char *key, const char *val, const 
  * commands (persisting in KV). nested = called from inside a command (`pwr policy pull`). */
 static void policy_apply(const char *body, apply_stat_t *st, bool nested)
 {
-	char v[32], cmd[64];
+	char v[48], cmd[80];   /* v: a POSIX TZ string (sd_tz_get) */
 	uint32_t n;
 	bool b;
 
 	os_memset(st, 0, sizeof(*st));
+	if (json_get(body, "tz", v, sizeof(v)) && v[0]) {   /* 0.34: Home Assistant's time zone as a POSIX rule */
+		wc_tz_t t;
+		if (!wc_tz_parse(v, &t))
+			st->bad++;
+		else if (os_strcmp(v, sd_tz_get()) != 0) { snprintf(cmd, sizeof(cmd), "sd tz %s", v); apply_cmd(st, "tz", v, cmd, nested); } else st->same++;
+	}
 	if (json_get(body, "volume", v, sizeof(v))) {
 		if (json_uint(v, 0, 100, &n)) {
 			if (n != vol_get()) { snprintf(cmd, sizeof(cmd), "vol %u", n); apply_cmd(st, "volume", v, cmd, nested); } else st->same++;

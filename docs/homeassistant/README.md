@@ -27,7 +27,11 @@ Files:
   the HA core container: text -> HA TTS -> 16 kHz mono WAV under `/config/www/doorbell/`.
 - [`doorbell_policy.py`](doorbell_policy.py) (fw 0.25): helper run by `shell_command.doorbell_policy_write`:
   the seven setting helpers -> `/config/www/doorbell/policy.json` (with `rev` = timestamp), which the
-  device fetches and applies on every boot.
+  device fetches and applies on every boot. Since fw 0.34 it adds `tz`: Home Assistant's own time zone
+  as a POSIX rule (daylight saving included), so the device's local time follows HA with nothing to
+  set on the device; the Date header of the same reply sets its clock right after every wake, also
+  when the doorbell is firewalled from the internet (no SNTP). `DOORBELL_TZ` in the `shell_command`
+  environment overrides the zone.
 - [`doorbell_zone.py`](doorbell_zone.py) (optional, log-only prototype): run by
   `script.doorbell_zone_score` after motion, a ring and RTC wakes; scores movement inside a polygon of
   the frame ("own lot") from five snapshots and writes the result to the logbook and
