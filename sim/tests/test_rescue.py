@@ -58,3 +58,23 @@ def test_rescue_mode_sleeps_on_battery_and_reports_again(fast_sim, sink):
     mark = sink.mark()
     assert sim.ctl_cmd("sim press").startswith("ok\n[sim] button pressed while asleep")
     assert sink.wait_for("rescue", 10, since=mark)["forced"] == 1
+
+
+def test_rescue_on_then_off_in_one_boot_leaves_no_forced_flag(fast_sim, sink):
+    """0.33.3: rescue_clear() cleared the KV flag only when this boot was forced, so the next boot was rescue."""
+    sim = fast_sim
+    sim.cmd("rescue on")
+    assert "crash count cleared" in sim.cmd("rescue off")
+    assert sim.state_json()["kv"]["db_rescue"] == "0"
+    mark = sink.mark()
+    sim.cmd("reboot")
+    assert sink.wait_for("boot", 10, since=mark)
+    assert "normal" in sim.cmd("rescue")
+
+
+def test_rescue_on_survives_a_failed_ota_in_the_same_boot(fast_sim):
+    """0.33.3: a `rescue on` typed before a failed OTA still holds (rescue_unclear() restores the KV flag)."""
+    sim = fast_sim
+    sim.cmd("rescue on")
+    assert sim.cmd("ota http://127.0.0.1:9/nothing.rbl") == "ok"
+    assert wait_until(lambda: sim.state_json()["kv"].get("db_rescue") == "1", 5), "failed OTA dropped `rescue on`"

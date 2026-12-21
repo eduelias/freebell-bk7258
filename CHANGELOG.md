@@ -4,6 +4,17 @@ Versions are the `FW_VERSION` in `src/version.h` (`project/main/app_main.c` befo
 report JSON and in `sys info`). Dates are 2026 unless stated; most of this was written between 2026-10-01 and
 2026-10-03.
 
+## 0.33.3
+- **The first ring after boot is reported.** The 10 s report limiter started at 0, so a press in the
+  first 10 s of uptime played the chime but sent no webhook (a visitor whose approach woke the device by
+  PIR, or any press right after a reboot or OTA). It starts at `0 - 10001` now.
+- **`rescue off` (and every OTA) clear a `rescue on` of the same boot.** `rescue_clear()` cleared
+  `db_rescue` only when the running boot had been forced, so `rescue on` then `rescue off` said "cleared"
+  and the next boot was rescue mode anyway. `rescue_unclear()` (a failed OTA) puts the flag back as it was.
+- **`formal/`: Lean 4 proofs** of the RTSP length check (0.33.0), the ring limiter, the rescue flags,
+  `batt_pct` and `sd_civil`; new CI job `formal`. `sim/tests/test_contract.py` fails when the C the
+  models copy changes. The simulator follows both fixes, with a test for each.
+
 ## 0.33.2
 The microSD slot is flaky, so the firmware now stops touching a card that keeps failing, and stays away from
 it when it could be what crashed the device. Nothing else changes; photos still go to the card while it works.

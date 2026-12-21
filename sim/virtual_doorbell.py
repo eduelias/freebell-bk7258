@@ -605,7 +605,7 @@ class Device:
         self.got_ip = False
         self.state = "booting"
         self.ring_count = self.motion_count = 0
-        self.last_ring_ms = self.last_ring_report_ms = -10 ** 9
+        self.last_ring_ms = self.last_ring_report_ms = -10 ** 9   # net.c 0.33.3: the first press after boot is always reported
         self.last_motion_ms = 0
         self.pend_boot = self.pend_ring = self.pend_motion = self.pend_test = self.pend_fx = False
         self.wake_pending = bool(wake_reason)
@@ -897,20 +897,21 @@ class Device:
 
     def rescue_unclear(self) -> None:
         """A failed OTA download: what rescue_clear() wiped stands again."""
-        crashes, forced = getattr(self, "cleared", (0, False))
+        crashes, forced, kv = getattr(self, "cleared", (0, False, False))
         if crashes:
             self.rescue_crashes = crashes
             self.store.kv_set("db_crashes", str(crashes))
-        if forced:
-            self.rescue_forced = True
+        self.rescue_forced = forced
+        if kv:
             self.store.kv_set("db_rescue", "1")
 
     def rescue_clear(self) -> None:
-        self.cleared = (self.rescue_crashes, self.rescue_forced)
+        kv = self.store.kv_get("db_rescue") == "1"   # 0.33.3: the KV flag, so a `rescue on` of this boot is cleared too
+        self.cleared = (self.rescue_crashes, self.rescue_forced, kv)
         self.rescue_crashes = 0
         self.store.kv_set("db_crashes", "0")
-        if self.rescue_forced:
-            self.rescue_forced = False
+        self.rescue_forced = False
+        if kv:
             self.store.kv_set("db_rescue", "0")
 
     # ------------------------------------------------------------ crash recorder (crashlog.c)

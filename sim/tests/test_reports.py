@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from conftest import wait_until
+from conftest import Sim, wait_until
 
 REQUIRED = {"event", "fw", "ip", "mv", "light_mv", "uptime_s", "motion_count", "ring_count", "pir_on", "pir_sens", "sd",
             "batt_mv", "batt_pct", "usb", "charging"}
@@ -97,3 +97,15 @@ def test_sd_health_in_reports(sim, sink):
     sim.cmd("hook test")
     assert sink.wait_for("test", 5, since=mark)["sd"] == "off"
     sim.cmd("sd auto on")
+
+
+def test_press_right_after_boot_is_reported(tmp_path, sink):
+    """0.33.3: the report rate limit started at 0, so a press in the first 10 s of uptime sent no webhook."""
+    s = Sim(tmp_path, sink)
+    try:
+        sink.wait_for("boot", 10, since=s.start_mark)
+        mark = sink.mark()
+        s.cmd("sim press")                                          # ~1-2 s of uptime
+        assert sink.wait_for("ring", 5, since=mark)
+    finally:
+        s.stop()
