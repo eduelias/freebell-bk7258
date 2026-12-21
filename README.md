@@ -130,7 +130,7 @@ sys info                            # fw, ip, heap, reset reason, light/battery 
 
 From here on use the LAN: `python3 tools/dbcmd.py sys info`, and `scripts/release.sh` builds,
 publishes the `.rbl` where `OTA_URL_BASE` serves it and runs `ota` on the device (`--no-build` to
-ship the current image). Worked example with the author's addresses: `DOORBELL_HOST=192.168.2.89`,
+ship the current image). Worked example with the author's addresses: `DOORBELL_HOST=192.168.2.51`,
 `HA_URL=http://192.168.2.80:8123`, `OTA_URL_BASE=http://192.168.2.80:8123/local/doorbell`,
 `OTA_PUBLISH="scp {rbl} root@192.168.2.80:/config/www/doorbell/"`.
 

@@ -69,7 +69,8 @@ template:
           sleep_min: "{{ trigger.event.data.sleep_min }}"
           wake_pir: "{{ trigger.event.data.wake_pir }}"
       - name: Doorbell BK7258 SD card
-        # fw 0.28.1: "sd" in every report: ok | nocard (detect switch open) | fail (last mount/save failed) | off
+        # fw 0.28.1: "sd" in every report: ok | nocard (detect switch open) | fail (last mount/save failed) | off;
+        # fw 0.33.2: tripped (breaker open: the card kept failing, the firmware leaves it alone until `sd reset`)
         unique_id: doorbell_bk7258_sd
         icon: mdi:micro-sd
         state: "{{ trigger.event.data.sd if trigger.event.data.sd else this.state }}"
@@ -116,19 +117,23 @@ automation:
           message: "Doorbell battery {{ states('sensor.doorbell_bk7258_battery') }} % - charge it"
     mode: single
 
-  # fw 0.28.1: one push when the card goes missing or stops working (entity id from the sensor's name)
+  # fw 0.28.1: the card is taped into its slot; say so when the doorbell reports it missing or failing
   - id: doorbell_bk7258_sd_problem
     alias: "Doorbell BK7258: microSD problem"
+    description: "fw 0.28.1 reports the card state in every report (ok / nocard / fail / off; 0.33.2: tripped). One push when it turns nocard, fail or tripped."
     triggers:
       - trigger: state
         entity_id: sensor.doorbell_bk7258_sd_card
-        to: [nocard, fail]
+        to: [nocard, fail, tripped]
     actions:
       - action: notify.doorbell_family
         data:
           title: Doorbell
           message: >-
-            {{ 'The doorbell no longer sees its microSD card.' if trigger.to_state.state == 'nocard' else
+            {{ 'The doorbell no longer sees its microSD card (it may have slipped out of the tape).'
+               if trigger.to_state.state == 'nocard' else
+               'The doorbell stopped using its microSD card after repeated failures (`sd reset` re-enables it).'
+               if trigger.to_state.state == 'tripped' else
                'The doorbell cannot write to its microSD card (loose contact or a damaged card).' }}
             Snapshots still go to Home Assistant.
     mode: single
@@ -198,6 +203,10 @@ shell_command:
     "{{ states('input_boolean.doorbell_pir_wake') }}" "{{ states('input_number.doorbell_day_interval') }}"
     "{{ states('input_number.doorbell_night_interval') }}" "{{ states('input_number.doorbell_dark_mv') }}"
     "{{ states('input_boolean.doorbell_night_light') }}"
+  # 2026-10-12: "own lot" zone movement score after a motion/ring (log-only prototype, see doorbell_zone.py);
+  # frames + diff masks + log.csv in /media/doorbell_zone/
+  doorbell_zone_score: >-
+    python3 /config/doorbell_zone.py "{{ tag | default('manual') }}"
 
 script:
   # 2026-11-09 snapshot gallery: keep a timestamped copy of a pushed picture and refresh sensor.snapshot_gallery.
@@ -217,6 +226,28 @@ script:
       - event: snapshot_gallery
         event_data:
           files: "{{ r.stdout.split('\n') | reject('eq', '') | list }}"
+
+  # 2026-10-12: run the zone scorer without holding up the webhook automation (started with script.turn_on)
+  doorbell_zone_score:
+    alias: "Doorbell: zone movement score (log only)"
+    mode: queued
+    max: 3
+    fields:
+      tag: {description: "motion | ring | manual", example: "motion", default: "manual"}
+    sequence:
+      - action: shell_command.doorbell_zone_score
+        data: {tag: "{{ tag | default('manual') }}"}
+        response_variable: zr
+      - variables:
+          z: "{{ zr.stdout | from_json if (zr.returncode == 0 and zr.stdout) else {} }}"
+      - action: logbook.log
+        data:
+          name: Doorbell zone
+          message: >-
+            {{ tag | default('manual') }}:
+            {% if z.ok | default(false) %}lot {{ z.zone_max }} %, elsewhere {{ z.outside_max }} %, brightness {{ z.luma }} ({{ z.frames }} frames, {{ z.ms }} ms)
+            {% else %}no score (rc {{ zr.returncode }}, {{ (z.error | default(zr.stderr[-120:])) }}){% endif %}
+
 
   doorbell_say:
     alias: "Doorbell: say (TTS through the doorbell speaker)"
