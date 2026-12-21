@@ -12,7 +12,7 @@ night light, battery reporting and deep sleep, optional microSD recording, and o
 Why: the author's unit shipped without a Tuya licence and could never be paired, and the licence
 can only be issued by the OEM. Rather than e-waste it, the stock image was dumped, the board was
 reverse-engineered from that image and from the bench, and TuyaOS was replaced. Status: **works,
-in daily use by the author since 2026-10-03** (v0.24.0 then; v0.28.0 now). It is a one-person hobby project; read
+in daily use by the author since 2026-10-03** (v0.24.0 then; v0.33.3 now). It is a one-person hobby project; read
 the two sections below before you flash anything.
 
 ## Legal and safety
@@ -130,7 +130,7 @@ sys info                            # fw, ip, heap, reset reason, light/battery 
 
 From here on use the LAN: `python3 tools/dbcmd.py sys info`, and `scripts/release.sh` builds,
 publishes the `.rbl` where `OTA_URL_BASE` serves it and runs `ota` on the device (`--no-build` to
-ship the current image). Worked example with the author's addresses: `DOORBELL_HOST=192.168.2.89`,
+ship the current image). Worked example with the author's addresses: `DOORBELL_HOST=192.168.2.51`,
 `HA_URL=http://192.168.2.80:8123`, `OTA_URL_BASE=http://192.168.2.80:8123/local/doorbell`,
 `OTA_PUBLISH="scp {rbl} root@192.168.2.80:/config/www/doorbell/"`.
 
@@ -296,6 +296,7 @@ PIR cooldown, night-light arbiter, sleep/wake cycle, OTA version bump and KV per
 | `scripts/` | `build.sh`, `build-remote.sh`, `flash.sh`, `release.sh`, `env.example` |
 | `tools/` | host-side Python: ROM flasher (`bkwrite.py`, `bkread.py`, `bkdump.py`, `bkreboot.py`, `linkcheck.py`), serial (`shell.py`, `serial_capture.py`), LAN (`dbcmd.py`, `smoke.py`: read-only before/after snapshot of a device, for checking an OTA), HA (`ha_generic_camera.py`), RTSP two-way audio test client (`rtsp_backchannel.py`), audio and pin-mapping helpers |
 | `sim/` | virtual doorbell + tests |
+| `formal/` | Lean 4 proofs of pure firmware logic: RTSP length check, ring limiter, rescue flags, battery curve, epoch to date ([formal/README.md](formal/README.md)) |
 | `docs/homeassistant/` | HA automation, package, TTS helper, policy file writer, setup guide |
 | `docs/notes/` | technical notes: [flashing](docs/notes/flashing.md), [camera](docs/notes/camera.md), [gpio-irq](docs/notes/gpio-irq.md), [pir](docs/notes/pir.md), [audio](docs/notes/audio.md), [night-light](docs/notes/night-light.md), [power](docs/notes/power.md), [sdcard](docs/notes/sdcard.md), [pin-mapping](docs/notes/pin-mapping.md), [sdk-patches](docs/notes/sdk-patches.md), [bench-setup](docs/notes/bench-setup.md), [remote-build](docs/notes/remote-build.md) |
 | `docs/testplans/` | per-feature test plans with measured results ([index](docs/testplans/README.md)) |
@@ -329,7 +330,7 @@ PIR cooldown, night-light arbiter, sleep/wake cycle, OTA version bump and KV per
 Issues and pull requests are welcome, in particular reports from other IP10B/IP108 boards (pin
 differences, sensor variants), a photo for `docs/img/`, and the hardening items above. Keep
 hardware-touching changes behind a test plan like the ones in `docs/testplans/`; the simulator
-suite must stay green. Built on Beken's Armino SDK and AVDK; the OV9650 driver follows Beken's
+suite must stay green, and so must `lake build` in `formal/`. Built on Beken's Armino SDK and AVDK; the OV9650 driver follows Beken's
 `dvp_ov2640.c` and programs the sensor configuration the shipped firmware uses. Full credits and
 licences of the included third-party files: [NOTICE](NOTICE).
 

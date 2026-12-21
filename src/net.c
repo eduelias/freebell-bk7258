@@ -120,7 +120,9 @@ static void motion_cb(void)
 	power_user_event(false);
 }
 
-static volatile uint32_t s_last_ring_report_ms;
+/* 0 - 10001: the first press after boot is always reported. 0 swallowed a press in the first 10 s of
+ * uptime, e.g. a visitor whose approach woke the device by PIR (0.33.3; formal/Freebell/RingRate.lean) */
+static volatile uint32_t s_last_ring_report_ms = 0u - 10001u;
 
 static void button_isr(gpio_id_t id)
 {

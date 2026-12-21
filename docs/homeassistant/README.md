@@ -15,16 +15,24 @@ Files:
 - [`automations/doorbell_bk7258_webhook.yaml`](automations/doorbell_bk7258_webhook.yaml): the webhook
   automation. Fans every report out as the event `doorbell_bk7258_report`, keeps the last payload in
   a text helper, and on `ring`/`motion` pushes a notification followed by a camera snapshot; `boot`
-  and `wake` go to the logbook (an RTC wake also takes a snapshot).
+  and `wake` go to the logbook (an RTC wake also takes a snapshot); `rescue` (fw 0.28.1) gives a push
+  and a persistent notification, `crash` (fw 0.33.1, the record of the last crash) a persistent
+  notification with the `tools/crashdecode.py` command line.
 - [`packages/doorbell_bk7258.yaml`](packages/doorbell_bk7258.yaml): the package: `notify.doorbell_family`
   group, battery/voltage/light/last-event template sensors and USB/charging binary sensors fed by
   the event, a low-battery automation, and the talk integration (`rest_command`, `shell_command`,
-  `script.doorbell_say`, `script.doorbell_play`).
+  `script.doorbell_say`, `script.doorbell_play`), the microSD push (`nocard`, `fail`, and `tripped` from
+  fw 0.33.2) and the zone scorer's `shell_command` and script.
 - [`doorbell_tts_wav.py`](doorbell_tts_wav.py): helper run by `shell_command.doorbell_tts_wav` inside
   the HA core container: text -> HA TTS -> 16 kHz mono WAV under `/config/www/doorbell/`.
 - [`doorbell_policy.py`](doorbell_policy.py) (fw 0.25): helper run by `shell_command.doorbell_policy_write`:
   the seven setting helpers -> `/config/www/doorbell/policy.json` (with `rev` = timestamp), which the
   device fetches and applies on every boot.
+- [`doorbell_zone.py`](doorbell_zone.py) (optional, log-only prototype): run by
+  `script.doorbell_zone_score` after motion, a ring and RTC wakes; scores movement inside a polygon of
+  the frame ("own lot") from five snapshots and writes the result to the logbook and
+  `/media/doorbell_zone/`. The polygon is the author's drive: recalibrate it for yours, or drop the
+  script and its three `script.turn_on` calls in the automation. Needs Pillow in the HA container.
 
 ## Setup
 
@@ -105,15 +113,15 @@ Files:
 
 ## Worked example
 
-The author's bench: device `192.168.2.89`, Home Assistant `192.168.2.80`.
+The author's setup: device `192.168.2.51`, Home Assistant `192.168.2.80`.
 
 ```bash
 python3 tools/dbcmd.py hook set 192.168.2.80:8123/api/webhook/doorbell_0123456789abcdef
 python3 tools/dbcmd.py hook test
 python3 tools/ha_generic_camera.py add --name "Doorbell BK7258" \
-    --still http://192.168.2.89:8080/snapshot.jpg --stream rtsp://192.168.2.89:554/live \
+    --still http://192.168.2.51:8080/snapshot.jpg --stream rtsp://192.168.2.51:554/live \
     --rtsp-transport tcp --framerate 5
-curl -o /dev/null -w '%{http_code}\n' http://192.168.2.89:8080/snapshot.jpg
+curl -o /dev/null -w '%{http_code}\n' http://192.168.2.51:8080/snapshot.jpg
 ```
 
 ## Entities you get
@@ -123,7 +131,8 @@ curl -o /dev/null -w '%{http_code}\n' http://192.168.2.89:8080/snapshot.jpg
 (attributes `reason`, `fw`, `ip`, `uptime_s`), `binary_sensor.doorbell_bk7258_usb_power`,
 `binary_sensor.doorbell_bk7258_charging`, `input_text.doorbell_bk7258_last_report`,
 `camera.doorbell_bk7258`, `notify.doorbell_family`, `script.doorbell_say`, `script.doorbell_play`,
-`sensor.doorbell_bk7258_policy` (fw 0.25) and the event `doorbell_bk7258_report` for your own
+`sensor.doorbell_bk7258_policy` (fw 0.25), `sensor.doorbell_bk7258_sd_card` (fw 0.28.1),
+`script.doorbell_zone_score` and the event `doorbell_bk7258_report` for your own
 automations; the seven setting helpers of step 6 and the `rest_command.doorbell_cmd` action
 (`data: {cmd: "vol 60"}`, reply text in `response_variable`, only while the device is awake). Snapshots are written to
 `/config/www/doorbell/last_ring.jpg`, `last_motion.jpg` and `wake_latest.jpg`.

@@ -59,3 +59,21 @@ def test_report_json_has_the_firmware_fields():
     dev.boot_reason = "power-on"
     sim_fields = set(re.findall(r'"([a-z_]+)":', dev.report_json("boot")))
     assert fw_fields - {"reason"} <= sim_fields, "report fields missing in the simulator: %s" % (fw_fields - sim_fields)
+
+
+def test_formal_models_match_the_c_source():
+    """formal/ proves properties of hand-copied models: fail when the C they copy changes."""
+    pair = re.compile(r"\{?\(?\s*(\d{4})\s*,\s*(\d{1,3})\s*[)}]")
+    c_tbl = re.search(r"batt_pct\(.*?tbl\[\]\[2\] = \{(.*?)\};", (REPO / "src" / "power.c").read_text(), re.S)
+    lean_tbl = re.search(r"def tbl .*?:=(.*?)\]\n", (REPO / "formal" / "Freebell" / "BattPct.lean").read_text(), re.S)
+    assert c_tbl and lean_tbl
+    c_rows = pair.findall(c_tbl.group(1))
+    assert len(c_rows) >= 10 and c_rows == pair.findall(lean_tbl.group(1)), "batt_pct table differs from formal/"
+    lines = {
+        "rtsp.c": "if (cl < 0 || cl > (int)sizeof(c->rx) - 1 - hl) {",
+        "net.c": "static volatile uint32_t s_last_ring_report_ms = 0u - 10001u;",
+        "net.c ": "if (now - s_last_ring_report_ms > 10000) {",
+        "sdcard.c": "uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;",
+    }
+    for f, line in lines.items():
+        assert line in (REPO / "src" / f.strip()).read_text(), "%s changed: update formal/ (%s)" % (f.strip(), line)

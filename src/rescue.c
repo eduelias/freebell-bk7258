@@ -30,7 +30,7 @@ static bool s_active, s_forced, s_healthy;
 static void report_task(beken_thread_arg_t arg);
 static uint32_t s_crashes, s_reason;
 static uint32_t s_cleared_crashes;   /* what the last rescue_clear() wiped, for rescue_unclear() */
-static bool s_cleared_forced;
+static bool s_cleared_forced, s_cleared_kv;   /* this boot was forced / the KV flag was set */
 
 /* The one list of crash-type reset codes (power.c uses it for its sleep backoff). On this build a
  * watchdog bite arrives as NMI_WDT; a supply dip that no handler announced reads as power-on. */
@@ -107,12 +107,14 @@ void rescue_clear(void)
 {
 	s_cleared_crashes = s_crashes;
 	s_cleared_forced = s_forced;
+	/* the KV flag, not s_forced: `rescue on` sets only the KV, so `rescue on` + `rescue off` in one boot
+	 * left it set and the next boot was rescue mode anyway (0.33.3) */
+	s_cleared_kv = kv_u32(KV_RESCUE) == 1;
 	s_crashes = 0;
 	kv_put_u32(KV_CRASHES, 0);
-	if (s_forced) {
-		s_forced = false;
+	s_forced = false;
+	if (s_cleared_kv)
 		kv_put_u32(KV_RESCUE, 0);
-	}
 }
 
 /* A failed OTA download: nothing was installed, so what rescue_clear() wiped stands again. Without it a
@@ -123,10 +125,9 @@ void rescue_unclear(void)
 		s_crashes = s_cleared_crashes;
 		kv_put_u32(KV_CRASHES, s_crashes);
 	}
-	if (s_cleared_forced) {
-		s_forced = true;
+	s_forced = s_cleared_forced;
+	if (s_cleared_kv)
 		kv_put_u32(KV_RESCUE, 1);
-	}
 }
 
 /* TCP channel filter in rescue mode */

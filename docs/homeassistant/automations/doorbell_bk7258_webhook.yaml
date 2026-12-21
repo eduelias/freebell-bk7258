@@ -15,10 +15,12 @@
     Zone scorer (log only, doorbell_zone.py via script.doorbell_zone_score) runs on
     motion, ring and RTC wakes (idle baseline); results in the logbook and /media/doorbell_zone/log.csv.
     2026-10-17 (fw 0.28.1): "sd" and the rescue fields pass through; event "rescue"
-    -> persistent notification + push. 2026-11-09: every ring/motion snapshot is also
+    -> persistent notification + push. 2026-12-21 (fw 0.33.1+): event "crash" (the
+    record of the last crash, c_* fields) -> persistent notification + logbook. 2026-11-09: every ring/motion snapshot is also
     kept as /config/www/snapshots/<YYYYMMDD-HHMMSS>_{ring,motion,motion-single}.jpg
     (script.snapshot_keep -> sensor.snapshot_gallery, dashboard view Doorbell); the
-    ring-photo and motion pushes attach that file; tap opens the Doorbell gallery view (a /local/ file as clickAction does not work in the Android app),
+    ring-photo and motion pushes attach that file; tap opens the Doorbell gallery
+    view (the Android app cannot open a /local/ file as clickAction, 2026-11-10),
     with Live / Gallery action buttons.'
   triggers:
   - trigger: webhook
@@ -255,4 +257,21 @@
             importance: high
             tag: doorbell_rescue
             channel: doorbell
+    - conditions:
+      - condition: template
+        value_template: '{{ trigger.json.event == "crash" }}'
+      sequence:
+      - action: persistent_notification.create
+        data:
+          notification_id: doorbell_crash
+          title: Doorbell crashed
+          message: 'Crash #{{ trigger.json.c_seq }} in fw {{ trigger.json.c_fw }} after {{ trigger.json.c_up_s }} s
+            (reset reason {{ trigger.json.c_reason }}, task {{ trigger.json.c_task }}{{ '', microSD in use'' if (trigger.json.c_sd
+            | int(0)) else '''' }}). It restarted and runs again. Decode: `python3 tools/crashdecode.py --pc {{ trigger.json.c_pc }}
+            --ra {{ trigger.json.c_ra }}`.'
+      - action: logbook.log
+        data:
+          name: Doorbell BK7258
+          message: crash {{ trigger.json.c_seq }} fw {{ trigger.json.c_fw }} pc {{ trigger.json.c_pc }} ra {{ trigger.json.c_ra }}
+            reason {{ trigger.json.c_reason }} task {{ trigger.json.c_task }}
   mode: queued
