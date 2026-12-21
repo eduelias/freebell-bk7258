@@ -46,8 +46,10 @@ sleep will arm) and `wake_pir` (effective); the event `wake` with `reason`
    the PIR wake off** for that sleep (`pwr status`: `wake_pir on (FORCED OFF: battery)`, JSON
    `wake_pir: 0`). Clamped to 1..1440 min.
 
-Defaults 07:00-22:00, 15 min by day, 60 by night = about 70 wakes a day; each wake is ~3 min awake
-(120 s boot hold + 60 s idle), so the schedule is the main battery knob. Home Assistant sets the
+Defaults 07:00-22:00, 15 min by day, 60 by night = about 70 wakes a day. Until 0.32 each timed wake
+was ~2 min awake (the 120 s boot hold; measured in the field as wakes every 17 and 62 minutes); since
+0.33 a timed wake that sees nobody is ~35 s (30 s hold, 20 s idle), so the schedule still is the main
+battery knob but costs a quarter. Home Assistant sets the
 two intervals through the policy file (`input_number.doorbell_day_interval` / `_night_interval`);
 `pwr sched off` on the device is respected by the policy (the schedule keys are skipped).
 
@@ -80,11 +82,25 @@ with pull-down through the sleep so a floating pin cannot look "present" and the
 rising edge; pull-disable again at boot), console RX (10, SDK static map), PIR (24, rising, optional,
 forced off below 15 % battery), RTC alarm (interval from the schedule above).
 
-Policy for automatic sleep: never before 120 s uptime, never on USB unless `force`, never while
-busy (an HTTP client including HA's stream, spk/mic, ring effects, OTA, a pending report), only
-after `idle` seconds without a command, HTTP request, press or motion. Before sleeping: amplifier
-off, LEDs off, camera closed, GPIO 28/5/6/9 low, `bk_wifi_sta_stop`. A crash/watchdog boot inhibits
-automatic sleep; a sleep that does not happen backs out with a 10 min backoff.
+Policy for automatic sleep: never before 120 s uptime (30 s after a timed wake), never on USB unless
+`force`, never while busy (an HTTP client including HA's stream, spk/mic, ring effects, OTA, a pending
+report), only after `idle` seconds without a command, HTTP request, press or motion (20 s after a timed
+wake until a press or motion). Before sleeping: amplifier off, LEDs off, camera closed, GPIO 28/5/6/9
+low, `bk_wifi_sta_stop`.
+
+The limits around that policy (0.33):
+
+- On battery the device sleeps 30 minutes after the boot or the last USB plug/unplug whatever is busy
+  (`sleeping (max awake)`); an OTA is the only thing that is not cut. A plug or unplug restarts the
+  idle timer, so the sleep sequence never runs in the second the supply changes.
+- A crash-type boot (`rescue_is_crash()`, the same list rescue mode counts) holds automatic sleep off
+  for 10 minutes, so a crash in the sleep sequence stays a slow loop. Until 0.32 it held it off for
+  the whole boot: one crash boot emptied the battery.
+- A sleep that does not happen within 10 s reboots (a plain reboot, not a crash boot). A sleep
+  sequence that hangs for 60 s is rebooted by the heartbeat task.
+- Rescue mode has the one rule "30 minutes after the wake or the last command, sleep until the button,
+  USB or the 6-hour keepalive".
+- The reset reason is in every report (`"reset":CODE`) and in `pwr status` (`boot other (0x..)`).
 
 ## Verified on hardware (v0.21.0/0.21.1)
 

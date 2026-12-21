@@ -67,6 +67,22 @@ FAT timestamps are real thanks to SDK patch 0008; SDK patch 0009 makes the host 
 wait (30 ms) outlast the 25 ms hardware timeout so the ISR queue cannot get out of step. A tiny SNTP
 client (UDP/123, needs DNS for host names) runs once the network is up.
 
+## Breaker and crash protection (0.33.2)
+
+The slot is a weak point: a card that loses contact, a supply that drops with the camera, an SDK that waits
+for ever on the SDIO host. The firmware therefore treats the card as something that may disappear:
+
+| Situation | What happens |
+|---|---|
+| Two automatic saves give up in a row | breaker opens: no more automatic saves, no camera open, no SDIO traffic; `"sd":"tripped"` in the reports |
+| The device crashed while the card was mounted, present or powered | the next boot opens the breaker (the crash record carries the flag) |
+| An SD job runs for over 45 s | the heartbeat opens the breaker; the hung job cannot be killed but nothing new starts |
+| The camera closes while the card is mounted | the card is unmounted first (`sd_camera_power_cut()`); if an I/O is in flight and the lock does not come free in 2 s, the card is marked lost and dropped before its next use |
+| `f_close` fails | the save is a failed save, the file is removed |
+
+Closing it: `sd reset`, a manual `sd mount` or `sd save` that works, taking the card out and putting it back,
+or a boot with an empty slot. The state is in KV (`db_sd_trip`, `db_sd_fails`).
+
 ## Commands
 
 | Command | What it does | KV, default |

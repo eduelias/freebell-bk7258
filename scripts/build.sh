@@ -52,6 +52,8 @@ echo "build took $(( $(date +%s) - start ))s"
 ver=$(sed -nE 's/^#define FW_VERSION "([^"]+)"/\1/p' "$HERE/src/version.h")
 cp "$OUT/doorbell/bk7258/all-app.bin" "$FW_DIR/doorbell-fw_${ver}_avdk_all-app.bin"
 cp "$OUT/doorbell/bk7258/encrypt/app_pack.rbl" "$FW_DIR/doorbell-fw_${ver}_app_pack.rbl"
+cp "$OUT/doorbell/bk7258/app.nm" "$FW_DIR/doorbell-fw_${ver}_app.nm"   # symbols of this image, for tools/crashdecode.py
+gzip -c "$OUT/doorbell/bk7258/app.map" > "$FW_DIR/doorbell-fw_${ver}_app.map.gz"   # all functions with sizes, static ones too
 ln -sf "doorbell-fw_${ver}_app_pack.rbl" "$FW_DIR/doorbell-fw_latest_app_pack.rbl"
 ln -sf "doorbell-fw_${ver}_avdk_all-app.bin" "$FW_DIR/doorbell-fw_latest_all-app.bin"   # scripts/flash.sh default
 echo "ota image: $FW_DIR/doorbell-fw_${ver}_app_pack.rbl"

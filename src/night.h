@@ -40,3 +40,4 @@ void night_led_manual(int which, int state);
 bool night_auto_get(void);                        /* the `night auto` setting (policy.c) */
 void night_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv);
 void sys_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv);
+const char *reset_reason_str(uint32_t r);         /* SDK reset reason as text (`sys info`, `pwr status`, the boot log) */

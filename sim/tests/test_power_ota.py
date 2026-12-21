@@ -5,6 +5,7 @@ import functools
 import http.server
 import os
 import threading
+import time
 
 from conftest import port_open, wait_until
 
@@ -32,9 +33,43 @@ def test_sleep_rtc_wake_cycle(fast_sim, sink):
     boot = sink.wait_for("boot", 5, since=mark)
     wake = sink.wait_for("wake", 5, since=mark)
     assert wake["reason"] == "rtc" and boot["uptime_s"] <= wake["uptime_s"] <= 5
-    assert "boot deepsleep-rtc wake=rtc" in sim.cmd("pwr status")
+    assert "boot deepsleep-rtc (0x4) wake=rtc" in sim.cmd("pwr status")
     assert "reset 0x4 (deepsleep-rtc)" in sim.cmd("sys info")
     assert sim.state_json()["kv"]["db_pwr_snap"] == "1"
+
+
+def test_timed_wake_on_battery_is_short(fast_sim, sink):
+    """0.33: a timed wake that sees nobody sleeps again after the 30 s wake hold (20 s idle), not 120 s + 60 s;
+    the reports carry the reset code."""
+    sim = fast_sim
+    sim.cmd("pwr sched off")
+    sim.cmd("pwr snap_min 1")
+    sim.cmd("pwr sleep on")
+    assert sim.ctl_cmd("sim usb off").startswith("ok")
+    sim.cmd("pwr sleepnow")
+    assert wait_until(lambda: sim.ctl_cmd("sim status").startswith("ok\n[sim] asleep "), 5)
+    mark = sink.mark()
+    wake = sink.wait_for("wake", 10, since=mark)          # 60 s rtc at 20x
+    assert wake["reason"] == "rtc" and wake["reset"] == 0x4
+    # asleep again by itself: 30 s = 1.5 s at 20x; the old 120 s hold alone would be 6 s
+    assert wait_until(lambda: sim.ctl_cmd("sim status").startswith("ok\n[sim] asleep "), 4), "still awake 80 s after a timed wake"
+
+
+def test_awake_cap_on_battery(fast_sim):
+    """0.33: on battery the device sleeps after 30 minutes however busy it looks (here: a poller whose every
+    command restarts the idle timer)."""
+    sim = fast_sim
+    sim.cmd("pwr sleep on")
+    assert sim.ctl_cmd("sim usb off").startswith("ok")
+    assert sim.ctl_cmd("sim time 600").startswith("ok")   # 30 min = 3 s
+    t0 = time.monotonic()
+    while not sim.ctl_cmd("sim status").startswith("ok\n[sim] asleep "):
+        assert time.monotonic() - t0 < 8, "still awake 80 simulated minutes after the unplug"
+        try:
+            sim.cmd("ring dark 800")
+        except (OSError, SystemExit):
+            pass   # the ports are going down (dbcmd exits on a refused connection)
+        time.sleep(0.02)   # 12 simulated seconds: far inside the 60 s idle time
 
 
 def test_sleep_button_wake_rings(fast_sim, sink):
@@ -48,7 +83,7 @@ def test_sleep_button_wake_rings(fast_sim, sink):
     assert wait_until(lambda: port_open(sim.tcp), 10)
     assert sink.wait_for("wake", 5, since=mark)["reason"] == "button"
     assert sink.wait_for("ring", 5, since=mark)["ring_count"] == 1
-    assert "boot deepsleep-gpio wake=button" in sim.cmd("pwr status")
+    assert "boot deepsleep-gpio (0x3) wake=button" in sim.cmd("pwr status")
 
 
 def test_pwr_sleep_off_cancels_sleepnow(fast_sim):

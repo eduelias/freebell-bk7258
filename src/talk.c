@@ -523,7 +523,9 @@ static int speak_play_body(struct body *b, uint32_t *out_ms, uint32_t *in_bytes,
 		os_free(buf);
 		return 500;
 	}
-	while (!s_talk_abort && (n = body_read(b, buf, TALK_IO_CHUNK)) > 0) {
+	/* The deadline (0.33): `talk max` counts samples, so a sender that trickles one byte per socket
+	 * timeout held the speaker (no chime: the bell skips it while busy) and kept the device awake. */
+	while (!s_talk_abort && rtos_get_time() - t0 < (s_talk_max_s + 5) * 1000 && (n = body_read(b, buf, TALK_IO_CHUNK)) > 0) {
 		if (!c.err && !c.full)
 			pcm_feed(&c, buf, n);
 		if (c.stopped || ((c.full || c.err) && b->total > 4u * 1024 * 1024))

@@ -131,6 +131,12 @@ extern void bk_sdio_clk_gate_config(uint32_t enable);
 #define SD_PRE_DEFAULT_FLAGS 0          /* CMD0 x2 + CMD8 only, camera opened, CPU voted */
 #define SD_PRE_DEFAULT_GAP_MS 10        /* host deinit -> bk_sd_card_init gap */
 #define SD_KEEP_DEFAULT_S 30
+/* 0.33.2 breaker: the slot is flaky, so the code stops touching the card instead of crashing on it (see "breaker" below) */
+#define KV_SD_TRIP  "db_sd_trip"     /* "0" or why the breaker is open: survives every wake (each deep-sleep wake is a fresh boot) */
+#define KV_SD_FAILS "db_sd_fails"    /* automatic saves that gave up in a row */
+#define SD_TRIP_FAILS 2              /* this many automatic saves giving up in a row open the breaker */
+#define SD_STUCK_MS (45 * 1000)      /* a mount/save/unmount job that runs longer than this is hung in the SDK: open the breaker */
+#define SD_CAMCUT_WAIT_MS 2000       /* the camera supply is cut: wait this long for an I/O in flight before marking the card lost */
 #define SD_KEEP_MIN_S 5
 #define SD_NTP_FIRST_MS 15000
 #define SD_NTP_RETRY_MS (60 * 1000)
@@ -187,6 +193,12 @@ static volatile uint32_t s_saved, s_save_fail, s_dropped, s_deferred, s_retried;
 static uint32_t s_mounts, s_mount_fail, s_last_mount_ms, s_last_cold_save_ms;
 static uint32_t s_removed;     /* cards that left the slot while mounted or powered (sd_cd_watch) */
 static bool s_fail_since;      /* the last mount or save failed and none succeeded since (sd_health) */
+static bool s_tripped;                  /* breaker open: no automatic saves (the card is not touched) */
+static char s_trip_why[48];
+static uint32_t s_chain_fails;          /* automatic saves that gave up in a row (KV db_sd_fails) */
+static volatile uint32_t s_job_start_ms;   /* tick the running mount/save/unmount job started (0 = none), sd_tick() */
+static volatile uint8_t s_job_type;
+static volatile bool s_card_lost;       /* the camera supply was cut while an I/O was in flight: drop the card before its next use */
 static char s_last_file[48];
 static char s_result[112] = "idle";
 static char s_probe[300];               /* `sd probe` output, filled by the worker, replied by the caller */
@@ -272,6 +284,8 @@ const char *sd_health(void)
 		return "off";
 	if (sd_cd_level())
 		return "nocard";
+	if (s_tripped)
+		return "tripped";
 	return s_fail_since ? "fail" : "ok";
 }
 
@@ -775,6 +789,78 @@ static void sd_do_probe(const char *what)
 #endif
 }
 
+/* ---- breaker (0.33.2) ----
+ * A flaky slot used to cost four full bring-ups (camera open, SDIO host, power cycles) per ring or motion
+ * event, for ever. Now two automatic saves that give up in a row, a crash while the card was in use (the
+ * crash recorder says so, see sd_crash_flags()), or a job hung in the SDK for 45 s open the breaker: the
+ * card is not touched by automatic saves any more and the report says "sd":"tripped". It closes by `sd reset`,
+ * a manual `sd mount` / `sd save` that works, a card taken out and put back, or a boot with an empty slot.
+ * The state is in KV because every deep-sleep wake is a fresh boot. */
+static void sd_trip(const char *why)
+{
+	if (s_tripped)
+		return;
+	s_tripped = true;
+	os_strlcpy(s_trip_why, why, sizeof(s_trip_why));
+	kv_set(KV_SD_TRIP, s_trip_why);
+	os_printf("[sd] BREAKER OPEN: %s. Automatic saves stop; `sd reset`, a manual mount/save that works, or card out and in closes it\r\n", s_trip_why);
+}
+
+static void sd_untrip(const char *why)
+{
+	char v[12];
+
+	if (!s_tripped && !s_chain_fails)
+		return;
+	s_tripped = false;
+	s_trip_why[0] = 0;
+	s_chain_fails = 0;
+	snprintf(v, sizeof(v), "0");
+	kv_set(KV_SD_TRIP, v);
+	kv_set(KV_SD_FAILS, v);
+	os_printf("[sd] breaker closed: %s\r\n", why);
+}
+
+/* An automatic save gave up (all retries, or a final write/open failure). */
+static void sd_chain_failed(void)
+{
+	char v[12], why[48];
+
+	s_chain_fails++;
+	snprintf(v, sizeof(v), "%u", s_chain_fails);
+	kv_set(KV_SD_FAILS, v);
+	if (s_chain_fails >= SD_TRIP_FAILS) {
+		snprintf(why, sizeof(why), "%u saves gave up in a row", s_chain_fails);
+		sd_trip(why);
+	}
+}
+
+/* power.c / crashlog.c: bit 0 = the card is mounted, present or powered, bit 1 = an SD job is running. Plain reads, no locks:
+ * the crash recorder calls this with interrupts off. */
+uint32_t sd_crash_flags(void)
+{
+	return ((s_mounted || s_present || s_pwr_on) ? 1u : 0u) | (s_busy ? 2u : 0u);
+}
+
+/* crashlog.c at boot, before sd_init(): the last crash happened while the card was in use. KV only. */
+void sd_trip_for_crash(uint32_t seq)
+{
+	char why[48];
+
+	snprintf(why, sizeof(why), "crash #%u while the card was in use", seq);
+	kv_set(KV_SD_TRIP, why);
+	os_printf("[sd] BREAKER OPEN: %s. `sd reset` closes it\r\n", why);
+}
+
+/* Heartbeat task (30 s): a job hung in the SDK's unbounded SDIO waits cannot be killed, but nothing new is started. */
+void sd_tick(void)
+{
+	uint32_t st = s_job_start_ms;
+
+	if (st && s_job_type != JOB_FORMAT && s_job_type != JOB_PROBE && rtos_get_time() - st > SD_STUCK_MS)
+		sd_trip("SD job hung for over 45 s");
+}
+
 #if SD_HAVE_HOST
 /* ---- card operations (worker task; s_fs_mutex held around every FatFs call) ---- */
 
@@ -1112,7 +1198,12 @@ static int sd_do_save_inner(const char *event, uint32_t ev_ms, bool automatic)
 			break;
 		off += bw;
 	}
-	f_close(&s_fil);
+	{
+		FRESULT fc = f_close(&s_fil);   /* the directory entry and the FAT are written here: a failure is a failed save */
+
+		if (fr == FR_OK && fc != FR_OK)
+			fr = fc;
+	}
 	if (fr != FR_OK || off != (uint32_t)n) {
 		f_unlink(path);
 		s_save_fail++;
@@ -1260,6 +1351,10 @@ static void sd_autosave(const sd_job_t *j)
 		sd_drop(j, "sleeping");
 		return;
 	}
+	if (s_tripped) {   /* the card is not touched: no camera open, no SDIO, no retries */
+		sd_drop(j, "breaker open");
+		return;
+	}
 	if (now < SD_EARLY_MS) {
 		sd_defer(j, SD_EARLY_MS, false, "boot, media not ready");
 		return;
@@ -1275,8 +1370,16 @@ static void sd_autosave(const sd_job_t *j)
 		return;
 	}
 	r = sd_do_save(j->arg, j->ev_ms, true);
+	if (r == SD_SAVE_OK && s_chain_fails) {
+		char z[4] = "0";
+
+		s_chain_fails = 0;
+		kv_set(KV_SD_FAILS, z);
+	}
 	if (r == SD_SAVE_NOCARD) {
 		sd_drop(j, "no card (cd=1)");
+	} else if (r == SD_SAVE_FAIL) {   /* open/write failed for good (not "auto off" or "sleeping": checked above) */
+		sd_chain_failed();
 	} else if (r == SD_SAVE_TRANSIENT) {
 		if (j->retry < SD_RETRY_MAX) {
 			sd_defer(j, rtos_get_time() + (SD_RETRY_BASE_MS << j->retry), true, s_result);
@@ -1286,6 +1389,7 @@ static void sd_autosave(const sd_job_t *j)
 			s_save_fail++;
 			s_giveup_ms = rtos_get_time() ? rtos_get_time() : 1;
 			sd_set_result("save %s failed after %u attempts (%s)", j->arg, j->retry + 1, last);
+			sd_chain_failed();
 		}
 	}
 }
@@ -1370,12 +1474,33 @@ static bool sd_wait(uint32_t id, uint32_t ms)
 	return true;
 }
 
+/* The camera supply was cut while an I/O was in flight (sd_camera_power_cut() could not unmount in time):
+ * the card has no power, so forget it before it is used again. Worker only. */
+static void sd_apply_card_lost(void)
+{
+#if SD_HAVE_HOST
+	if (!s_card_lost)
+		return;
+	s_card_lost = false;
+	rtos_lock_mutex(&s_fs_mutex);
+	sd_drop_card();
+	rtos_unlock_mutex(&s_fs_mutex);
+	os_printf("[sd] card dropped: its supply was cut during an I/O\r\n");
+#endif
+}
+
 static void sd_run_job(const sd_job_t *j)
 {
 	s_busy = true;
+	s_job_type = j->type;
+	s_job_start_ms = rtos_get_time() | 1;
+	sd_apply_card_lost();
 	switch (j->type) {
 #if SD_HAVE_HOST
-	case JOB_MOUNT: sd_do_mount(); break;
+	case JOB_MOUNT:
+		if (sd_do_mount() == 0)
+			sd_untrip("manual mount worked");
+		break;
 	case JOB_UMOUNT: sd_do_umount(false); break;
 	case JOB_UMOUNT_OFF: sd_do_umount(true); break;
 	case JOB_FORMAT: sd_do_format(); break;
@@ -1383,6 +1508,8 @@ static void sd_run_job(const sd_job_t *j)
 		int r = sd_do_save(j->arg, j->ev_ms, false);
 		if (r == SD_SAVE_TRANSIENT || r == SD_SAVE_NOCARD)   /* SD_SAVE_FAIL is counted inside */
 			s_save_fail++;
+		if (r == SD_SAVE_OK)
+			sd_untrip("manual save worked");
 		break;
 	}
 	case JOB_AUTOSAVE: sd_autosave(j); break;
@@ -1391,7 +1518,28 @@ static void sd_run_job(const sd_job_t *j)
 	case JOB_PROBE: sd_do_probe(j->arg); break;
 	default: break;
 	}
+	s_job_start_ms = 0;
 	s_busy = false;
+}
+
+/* camera.c cam_power(0): the camera supply (which the card shares) is about to drop. Unmount first, so FatFs and the SDIO
+ * host are not left talking to a card without power (the SDK has unbounded waits for it). If an I/O is in flight and the
+ * file-system lock does not come free (the worker may itself be waiting for the camera lock the caller holds), do not wait
+ * for ever: mark the card lost and let the worker drop it. */
+void sd_camera_power_cut(void)
+{
+#if SD_HAVE_HOST
+	if (!s_queue || s_sleep || !(s_mounted || s_present))
+		return;
+	if (rtos_lock_mutex_timeout(&s_fs_mutex, SD_CAMCUT_WAIT_MS) != BK_OK) {
+		s_card_lost = true;
+		os_printf("[sd] camera supply cut while the card is busy: card marked lost\r\n");
+		return;
+	}
+	sd_drop_card();
+	rtos_unlock_mutex(&s_fs_mutex);
+	os_printf("[sd] camera supply cut: card unmounted first\r\n");
+#endif
 }
 
 /* keep window over (or sleep requested) and nobody pinned the card: power it down */
@@ -1418,7 +1566,12 @@ static void sd_cd_watch(void)
 {
 #if SD_HAVE_HOST
 	static uint8_t gone;
+	static int last_cd = -1;
+	int cd = sd_cd_level();
 
+	if (last_cd == 1 && cd == 0 && s_tripped)   /* taken out and put back: a different card or a re-seated one */
+		sd_untrip("card out and in");
+	last_cd = cd;
 	if (!(s_mounted || s_present) || !sd_cd_level()) {
 		gone = 0;
 		return;
@@ -1504,6 +1657,14 @@ void sd_init(void)
 			s_pre_gap_ms = 5000;
 	}
 	sd_cd_init();
+	if (kv_get(KV_SD_TRIP, v, sizeof(v)) && v[0] && os_strcmp(v, "0") != 0) {
+		s_tripped = true;
+		os_strlcpy(s_trip_why, v, sizeof(s_trip_why));
+		if (!sd_cd_settled_present())   /* nothing in the slot: whatever tripped it is gone */
+			sd_untrip("slot empty at boot");
+	}
+	if (kv_get(KV_SD_FAILS, v, sizeof(v)))
+		s_chain_fails = (uint32_t)sd_atoi(v);
 	if (kv_get(KV_SD_NTP, v, sizeof(v)))
 		os_strlcpy(s_ntp_host, v, sizeof(s_ntp_host));
 	if (kv_get(KV_SD_TZ, v, sizeof(v)))
@@ -1546,6 +1707,11 @@ void sd_on_event(const char *event)
 
 	if (!s_auto || !s_queue)
 		return;
+	if (s_tripped) {   /* breaker open: not even a queue entry */
+		s_dropped++;
+		snprintf(s_drop_why, sizeof(s_drop_why), "%s: breaker open", event);
+		return;
+	}
 	if (s_last_ev_ms && now - s_last_ev_ms < SD_DEDUPE_MS && os_strcmp(event, s_last_ev) == 0) {
 		s_dropped++;
 		snprintf(s_drop_why, sizeof(s_drop_why), "%s: duplicate +%u ms", event, now - s_last_ev_ms);
@@ -1593,6 +1759,9 @@ static void sd_cmd_status(void)
 			  s_sectors / 2048, s_free_mb, s_last_mount_ms, s_mounts, s_mount_fail, s_last_cold_save_ms,
 			  s_saved, s_save_fail, s_dropped, s_drop_why, s_deferred, s_retried, pend, s_last_file[0] ? s_last_file : "-");
 	}
+	if (s_tripped || s_chain_fails)
+		app_reply("[sd] BREAKER %s%s%s (gave up in a row: %u of %u; `sd reset` closes it)\r\n", s_tripped ? "OPEN: " : "closed", s_trip_why,
+			  s_card_lost ? " | card lost" : "", s_chain_fails, SD_TRIP_FAILS);
 	app_reply("[sd] auto %s keep %u s pwr %d pre %u,%u pins %u/%u/%u time %s (%s, ntp %u/%u %s tz %d)%s%s: %s\r\n",
 		  s_auto ? "on" : "off", s_keep_s, s_pwr_pin, s_pre_flags, s_pre_gap_ms, p[0], p[1], p[2], ts, s_time_src, s_ntp_ok,
 		  s_ntp_tries, s_ntp_host, s_tz_min, s_busy ? " BUSY" : "", s_sleep ? " SLEEP" : "", s_result);
@@ -1613,7 +1782,15 @@ void cli_sd_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
 		app_reply("[sd] not initialised\r\n");
 		return;
 	}
-	if (os_strcmp(argv[1], "mount") == 0) {
+	if (os_strcmp(argv[1], "reset") == 0) {
+		bool was = s_tripped || s_chain_fails;
+
+		s_card_lost = false;
+		sd_untrip("`sd reset`");
+		s_giveup_ms = 0;
+		s_fail_since = false;
+		app_reply(was ? "[sd] breaker closed: automatic saves may touch the card again\r\n" : "[sd] breaker was closed already\r\n");
+	} else if (os_strcmp(argv[1], "mount") == 0) {
 		s_pinned = true;   /* stays mounted + powered until `sd umount` */
 		id = sd_submit(JOB_MOUNT, NULL, 100);
 		app_reply(id && sd_wait(id, 8000) ? "[sd] %s (manual: pinned until `sd umount`)\r\n" : "[sd] mount still running: %s\r\n", s_result);

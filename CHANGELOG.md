@@ -4,6 +4,104 @@ Versions are the `FW_VERSION` in `src/version.h` (`project/main/app_main.c` befo
 report JSON and in `sys info`). Dates are 2026 unless stated; most of this was written between 2026-10-01 and
 2026-10-03.
 
+## 0.33.2
+The microSD slot is flaky, so the firmware now stops touching a card that keeps failing, and stays away from
+it when it could be what crashed the device. Nothing else changes; photos still go to the card while it works.
+
+- **Breaker** (`src/sdcard.c`). Two automatic saves that give up in a row (each is the whole retry chain of
+  four mounts), a crash while the card was in use, or an SD job hung in the SDK for 45 s open it. While it is
+  open a ring or motion event does not queue a job, open the camera, clock the SDIO bus or power-cycle
+  anything: it is a counted drop (`breaker open`). The reports say `"sd":"tripped"`. It is kept in KV
+  (`db_sd_trip`, `db_sd_fails`) because every deep-sleep wake is a fresh boot. It closes with `sd reset`,
+  a manual `sd mount` or `sd save` that works, a card taken out and put back, or a boot with an empty slot.
+- **A crash with the card in use opens it.** The crash record has a flags word (`sd_crash_flags()`: card
+  mounted, present or powered; an SD job running); at the next boot a new record with the bit set opens
+  the breaker (`BREAKER OPEN: crash #N while the card was in use`). The `crash` event carries `c_sd`.
+  Records written by 0.33.1 are not read any more (the record layout changed).
+- **The camera no longer pulls the card's supply from under it.** The card shares the camera supply, and
+  every camera close (a live view starting, a snapshot switching the mode, an RTSP release) cut it, also in
+  the middle of a FatFs write or an SDIO transfer, where the SDK has waits without a timeout. Before the
+  supply drops the card is now unmounted first; if an I/O is in flight and the file-system lock does not
+  come free within 2 s, the card is marked lost and dropped before its next use.
+- **`f_close` is checked.** The directory entry and the FAT are written there; a failure was ignored and the
+  save counted as done.
+- `sd status` shows the breaker line; `sd reset` closes it. The simulator models all of it
+  (`sim sd fail|ok`, `sim card in|out`) with `sim/tests/test_sd_breaker.py`.
+
+## 0.33.1
+A crash can be read over the air. The doorbell crashed with reset code 0xe (a failed assert) five times in
+an evening and the cause was only on the UART, which is not worth a cable for a device that sits on a door.
+
+- **Crash recorder** (`src/crashlog.c`, SDK patch `0014-crash-record-hook.patch`). The SDK calls a weak
+  `bk_crash_record()` on every crash-type reset it raises itself: a failed `BK_ASSERT`, an illegal
+  instruction, a data abort. The firmware writes the reset reason, the call site (`pc`, `ra`), 64 words of
+  the stack, the task name, the heap and the last 1.2 KB of the RAM log into one of two spare flash
+  sectors (0x3FA000 and 0x3FB000, the end of the `usr_config` partition: blank in the stock image, unused, and the
+  only kind of flash the SDK driver lets the application write; the older one is
+  erased next, so a write cut short by the watchdog never loses the previous record). A watchdog bite and
+  a supply dip leave nothing: no code runs then.
+- **After the reboot** the record is printed into the RAM log (`log`, `GET /log?t=TOKEN`) and the
+  reporter sends one `crash` event to Home Assistant (`c_pc`, `c_ra`, `c_reason`, `c_task`, `c_seq`,
+  `c_fw`, `c_up_s`; the keys sort before `charging` so the 255-character helper keeps them). Rescue mode
+  sends it after its `rescue` report. The record stays in flash until a newer one replaces it.
+- **`crash` command**: `crash` (summary), `crash dump` (stack and log tail into the log), `crash clear`,
+  `crash assert` (a real `BK_ASSERT`, for testing). `crash` and `log` also run in rescue mode.
+- **`tools/crashdecode.py`** turns the addresses into `function+offset (file:line)` with the `app.nm` that
+  `scripts/build.sh` now keeps next to every image (`doorbell-fw_<ver>_app.map.gz`, the linker map with every
+  function and its size, static ones too; `app.nm` has the global symbols only):
+  `python3 tools/crashdecode.py --live` (runs `crash dump` and `GET /log` over the LAN), or on a saved log,
+  or on the `c_pc`/`c_ra` of the Home Assistant event (`--pc`, `--ra`).
+- Version `0.33.1`; the 0.33.0 changes below are unchanged.
+
+## 0.33.0
+Battery and lock-out fixes after a week in which the doorbell never slept (2026-11-16 to 23: a charge
+lasted three days instead of about five weeks), and the audit that followed. Nothing here changes a
+command or a setting.
+
+- **A crash boot no longer turns sleep off for good.** `power_init()` set a flag after any crash-type
+  reset and nothing cleared it, so one such boot (seen around plugging and unplugging the charger) kept
+  the device awake until the battery was empty, and Home Assistant could not see why. Now a crash boot
+  holds automatic sleep off for 10 minutes. Every report carries `"reset":CODE` (the SDK reset reason),
+  and `pwr status` and the boot log show it in hex.
+- **Never awake for good on battery.** 30 minutes after a boot or a USB unplug the device sleeps
+  whatever still claims to be busy (`[pwr] sleeping (max awake)`); only an OTA is never cut. A live view
+  on battery therefore ends after 30 minutes. A button press and `pwr sleep on` restart the 30 minutes
+  (a ring late in a long session is not cut); motion does not. A sleep by the cap uses an RTC interval
+  of at least 180 minutes, so a poller does not get a fresh 30 minutes at every timed wake. The paths that could hold it awake are fixed as well:
+  an RTSP client that is not playing is dropped after 75 s without a request (only UDP sessions were),
+  the MJPEG `/stream` ends after 10 s without a frame (it looped for ever once the camera went to H.264),
+  `/speak` has an overall deadline of `talk max` + 5 s, and a sleep sequence that hangs is rebooted by
+  the heartbeat task after 60 s.
+- **A timed wake is short.** The 120 s boot hold applied to every RTC wake: about 70 wakes a day at
+  two minutes each for a few seconds of work. After a timed wake the hold is 30 s and the idle time
+  20 s until a press or motion (`pwr status`: `idle 60 s (timed wake: 20)`). Button, motion, power-on,
+  reboot and OTA boots keep the 120 s hold and the `pwr idle` setting.
+- **Unplugging USB no longer starts the sleep sequence in the same second.** The idle timer was long
+  expired while on USB; a plug or unplug now restarts it, and the awake cap counts from there.
+- **A sleep that does not happen reboots.** The back-out left the PIR interrupt disabled, the sensor
+  rail low (light sensor reads "day") and the SD worker refusing saves until the next reboot.
+- **Rescue mode sleeps.** It started no sleep task, so a boot-crash bug on battery ended with an empty
+  pack. Now: 30 minutes awake after a wake or command, then deep sleep until the button, a USB plug or
+  the 6-hour keepalive; every wake sends the `rescue` report again.
+- **One list of crash reset codes** (`rescue_is_crash()`): the sleep code's own list missed the NMI
+  watchdog, the code a watchdog bite arrives with on this build.
+- **RTSP: `Content-Length: 2147483647` crashed the device.** The length check added two ints, the sum
+  wrapped negative and the following `memmove` copied about 2 GB. Any host on the LAN could do it without
+  the token. The header is now looked up in the header block only.
+- **OTA:** a second `ota` while one is running is refused (it started a second writer on the same
+  partition), so is an OTA on battery below 15 % and a URL longer than the buffer. The refusals come back
+  on the command channel. A failed download puts the crash count and a forced rescue back (they are
+  cleared before the download because the SDK reboots inside it on success), so a wrong URL typed in
+  rescue mode no longer ends rescue mode.
+- **TCP channel:** a line that fills the 191-byte buffer is answered `too long` instead of being run cut
+  off.
+- **One reset-name table** (`reset_reason_str()` in night.c): `pwr status` and the boot log now print
+  the same names as `sys info` (`power-on`, `deepsleep-rtc`), followed by the code.
+- **`tok set` and `wifi set` refuse a value that does not fit** instead of storing it cut off (a 48+
+  character token locked the command channel until someone used the UART).
+- Simulator: mirrors the above; four new tests (short timed wake, awake cap, token length, rescue
+  mode sleeps and survives a failed OTA).
+
 ## 0.32.0
 - **JPEG quality: the SDK's 50 KB cap is lifted (`cam jpeg UP LOW`).** Every picture the doorbell ever
   served was encoded at IJG quality ~20 (1280x1024) to ~25 (720p): `jpeg_hal_init()` in bk_idk turns on

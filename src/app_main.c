@@ -60,6 +60,8 @@ static void heartbeat_task(beken_thread_arg_t arg)
 		os_printf("[" FW_NAME "] alive %u, uptime %u ms\r\n", n++, rtos_get_time());
 #if (CONFIG_SYS_CPU0)
 		rescue_tick();   /* 90 s up: clear the crash count */
+		power_tick();    /* a sleep sequence that hangs: reboot */
+		sd_tick();       /* an SD job hung in the SDK: open the breaker */
 #endif
 		rtos_delay_milliseconds(30000);
 	}
@@ -76,6 +78,7 @@ void user_app_main(void)
 			   heartbeat_task, 2048, NULL);
 
 #if (CONFIG_SYS_CPU0)
+	crashlog_init();      /* flash: a crash recorded by the previous boot goes into the RAM log */
 	if (rescue_boot_check()) {   /* 3 crash resets in a row (or `rescue on`): Wi-Fi, TCP channel and OTA only */
 		rescue_start();
 		return;

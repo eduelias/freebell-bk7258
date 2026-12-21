@@ -40,14 +40,16 @@ Report JSON gains `"batt_mv","batt_pct","usb","charging"` on every event, and a 
 `"wake"` with `"reason":"button|pir|usb|uart|rtc|gpioNN"` after every deep-sleep wake (sent as soon as
 the IP arrives; `ring`/`motion` are now also held until the IP arrives instead of being dropped).
 
-Policy when `pwr sleep on`: never before 120 s of uptime (every boot, including wakes), never while
+Policy when `pwr sleep on`: never before 120 s of uptime (30 s after a timed wake since 0.33), never while
 USB is present (unless force), never while busy (HTTP client incl. HA's MJPEG stream, speaker, mic,
 ring effects, OTA, a report waiting for Wi-Fi), and only after `idle` seconds without a command,
 HTTP request, press or motion. Before sleeping: amp off, LEDs off, camera closed, GPIO 28/5/6/9 low,
 `bk_wifi_sta_stop()`, GPIO 46 held low through the sleep. If the deep sleep does not happen within
-10 s the firmware backs out, reconnects Wi-Fi and refuses automatic sleep for 10 min. If the boot
-reason is a crash/watchdog, automatic sleep is inhibited for that boot (`pwr status` shows
-`INHIBITED crash boot`) so a bug in the sleep path cannot become a reboot loop on battery.
+10 s the firmware reboots (0.33; before, it backed out and refused automatic sleep for 10 min). If the
+boot reason is a crash/watchdog, automatic sleep is held off for 10 minutes (`pwr status` shows
+`crash-boot backoff`; until 0.32 for the whole boot) so a bug in the sleep path cannot become a fast
+reboot loop on battery. On battery the device sleeps 30 minutes after the boot or a USB unplug whatever
+is busy.
 
 ## Recovery (read before step 3)
 

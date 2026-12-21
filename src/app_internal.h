@@ -40,6 +40,7 @@
 #include "audio_voc.h"    /* full-duplex voice engine (SDK aud_intf voice mode, AEC) for the RTSP audio tracks */
 #include "sdcard.h"   /* optional microSD storage (feature "sd") */
 #include "policy.h"   /* fw 0.25: policy pull, volume, RAM log, GET /cmd (policy.c) */
+#include "crashlog.h" /* fw 0.33.1: the last crash, kept in flash and readable over the air (crashlog.c) */
 #endif
 #ifdef DOORBELL_AVDK   /* all cores: media_service_init() runs on CPU0/1/2 */
 #include "media_service.h"
@@ -128,11 +129,13 @@ void cli_hook_cmd(CLI_ARGS);
 
 /* rescue.c: boot-loop protection */
 bool rescue_boot_check(void);
+bool rescue_is_crash(uint32_t reset);
 bool rescue_active(void);
 uint32_t rescue_crashes(void);
 void rescue_mark_healthy(void);
 void rescue_tick(void);
 void rescue_clear(void);
+void rescue_unclear(void);
 bool rescue_allows(const char *cmd);
 void rescue_start(void);
 void cli_rescue_cmd(CLI_ARGS);

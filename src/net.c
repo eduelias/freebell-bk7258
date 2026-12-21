@@ -117,7 +117,7 @@ static void motion_cb(void)
 	s_last_motion_ms = rtos_get_time();
 	s_motion_count++;
 	s_pend_motion = true;
-	power_activity();
+	power_user_event(false);
 }
 
 static volatile uint32_t s_last_ring_report_ms;
@@ -129,7 +129,7 @@ static void button_isr(gpio_id_t id)
 	if (now - s_last_ring_ms > 800) {
 		s_last_ring_ms = now;
 		s_ring_count++;
-		power_activity();
+		power_user_event(true);
 		s_pend_fx = true;   /* local feedback on every press: chime, ring LEDs, light when dark */
 		if (now - s_last_ring_report_ms > 10000) {   /* one notification per 10 s */
 			s_last_ring_report_ms = now;
@@ -186,6 +186,7 @@ static void reporter_task(beken_thread_arg_t arg)
 			policy_boot_fetch();   /* once per boot: GET policy.json from HA and apply it (<= ~3 s), so the boot report can say so */
 			policy_json(pol, sizeof(pol));
 			report_ex("boot", pol);
+			crashlog_post();   /* the previous boot's crash, once */
 			last_hb = rtos_get_time();
 		}
 		if (s_pend_fx) {
@@ -242,6 +243,10 @@ void cli_wifi_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **arg
 	wifi_link_status_t st = {0};
 
 	if (argc >= 4 && os_strcmp(argv[1], "set") == 0) {
+		if (os_strlen(argv[2]) >= sizeof(s_ssid) || os_strlen(argv[3]) >= sizeof(s_pass)) {   /* never store a cut-off credential */
+			REPLY("[wifi] refused: SSID or password too long\r\n");
+			return;
+		}
 		os_strlcpy(s_ssid, argv[2], sizeof(s_ssid));
 		os_strlcpy(s_pass, argv[3], sizeof(s_pass));
 		kv_set_str(KV_SSID, s_ssid);
@@ -270,6 +275,8 @@ static void ota_task(beken_thread_arg_t arg)
 	int ret = bk_http_ota_download(s_ota_url);
 
 	os_printf("[ota] result %d%s\r\n", ret, ret == 0 ? " (rebooting)" : "");
+	if (ret != 0)
+		rescue_unclear();   /* the old image still boots: its crash count and a forced rescue stand again */
 	ota_thread = NULL;
 	rtos_delete_thread(NULL);
 }
@@ -283,11 +290,23 @@ void cli_ota_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv
 		return;
 	}
 	if (!s_got_ip) {
-		os_printf("[ota] no network\r\n");
+		REPLY("[ota] no network\r\n");
+		return;
+	}
+	if (ota_thread) {   /* a second download would write the same partition */
+		REPLY("[ota] already running: %s\r\n", s_ota_url);
+		return;
+	}
+	if (!power_ota_ok()) {
+		REPLY("[ota] refused: battery too low without USB power (no rollback after a brownout)\r\n");
+		return;
+	}
+	if (os_strlen(argv[1]) >= sizeof(s_ota_url)) {
+		REPLY("[ota] refused: URL longer than %u characters\r\n", (unsigned)sizeof(s_ota_url) - 1);
 		return;
 	}
 	os_strlcpy(s_ota_url, argv[1], sizeof(s_ota_url));
-	rescue_clear();   /* the new image starts with a clean crash count (the SDK reboots on success, we do not return) */
+	rescue_clear();   /* the new image starts with a clean crash count (the SDK reboots inside the download on success; a failure undoes this in ota_task) */
 	os_printf("[ota] downloading %s\r\n", s_ota_url);
 	/* run in its own thread so the shell / TCP channel reply at once; the device reboots on success */
 	ret = rtos_create_thread(&ota_thread, BEKEN_APPLICATION_PRIORITY, "ota", ota_task, 8192, NULL);
@@ -334,14 +353,6 @@ bool app_power_got_ip(void)
 }
 
 #endif
-#if (CONFIG_SYS_CPU0)
-
-void app_wifi_reconnect(void)
-{
-	wifi_connect();
-}
-#endif
-
 #if (CONFIG_SYS_CPU0)
 /* ---- module API (app_main.c and the power hooks) ---- */
 void net_load_settings(void)

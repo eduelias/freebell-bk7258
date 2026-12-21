@@ -34,6 +34,7 @@
 #include <modules/wifi.h>
 #include "sdcard.h"   /* sd_adc_pin_blocked(): only with `sd pwr 13` set (not the default) is the ADC node driven; app_time_local() */
 #include "policy.h"   /* `pwr policy ...` (policy.c) */
+#include "night.h"    /* reset_reason_str(): one name table for `sys info`, `pwr status` and the boot log */
 #include "applog.h"   /* last: our os_printf lines go to the RAM log ring */
 
 #define PIN_USB_PRESENT BOARD_PIN_USB_PRESENT
@@ -59,10 +60,14 @@
 #define POWER_KEEPALIVE_MIN   360       /* RTC wake when snap_min is 0, so a sleeping device still reports twice a day */
 #define POWER_IDLE_MIN_S      20
 #define POWER_SNAP_MAX_MIN    1440
-#define POWER_FAIL_BACKOFF_MS (10 * 60 * 1000)
+#define POWER_BACKOFF_MS      (10 * 60 * 1000)   /* after a crash boot: no automatic sleep for this long */
+#define POWER_MAX_AWAKE_MS    (30 * 60 * 1000)   /* on battery: sleep anyway after this long, whatever claims to be busy */
+#define POWER_WAKE_HOLD_MS    (30 * 1000)        /* boot hold after a timed (RTC) wake: Wi-Fi + reports; POWER_BOOT_HOLD_MS after any other boot */
+#define POWER_SLEEP_STUCK_MS  (60 * 1000)        /* the sleep sequence takes < 20 s; longer = something in it hangs */
 #define POWER_TASK_PERIOD_MS  1000
 
-static bool s_sleep_en, s_force, s_wake_pir, s_inhibit;
+static bool s_sleep_en, s_force, s_wake_pir;
+static bool s_rescue;                        /* rescue mode (rescue.c): no modules, no KV settings, one rule: sleep after POWER_MAX_AWAKE_MS without a command */
 static bool s_hold9;   /* default off (0.26.2); `pwr hold9 on` keeps GPIO 9 high through the sleep */
 bool power_hold9(void) { return s_hold9; }
 static uint32_t s_idle_s = 60, s_snap_min, s_bchan = BOARD_ADC_BATTERY, s_bratio = BOARD_BATT_RATIO_PCT;
@@ -77,12 +82,15 @@ static volatile bool s_low_batt;                         /* < 15 %: PIR wake for
 #define POWER_DERATE_PCT       30
 static volatile uint32_t s_last_activity_ms;
 static volatile uint32_t s_sleep_at_ms;      /* pending `pwr sleepnow` deadline, 0 = none */
-static uint32_t s_fail_until_ms;
+static uint32_t s_backoff_until_ms;          /* crash boot: no automatic sleep before this uptime, 0 = none */
+static uint32_t s_boot_hold_ms = POWER_BOOT_HOLD_MS;
+static volatile uint32_t s_awake_since_ms;   /* the awake cap counts from here: boot (0), a USB plug/unplug, a button press, `pwr sleep on` */
+static volatile bool s_quiet;                /* timed (RTC) wake and nobody at the door yet: POWER_IDLE_MIN_S instead of the idle setting */
 static uint32_t s_boot_reason;
 static char s_wake_reason[12];
 static volatile bool s_wake_pending;
 static volatile bool s_sleeping;             /* the sleep sequence is running */
-static const char *s_inhibit_why = "";
+static uint32_t s_sleep_start_ms;
 
 /* ---- KV helpers ---- */
 static void kv_set_u32(const char *key, uint32_t v)
@@ -192,8 +200,15 @@ int power_json(char *buf, int cap)
 	uint32_t mv = power_batt_mv();
 	uint32_t next = power_wake_interval(NULL, 0);
 
-	return snprintf(buf, cap, ",\"batt_mv\":%u,\"batt_pct\":%u,\"usb\":%u,\"charging\":%u,\"sleep_min\":%u,\"wake_pir\":%u",
-			mv, batt_pct(mv, chg), usb_present() ? 1 : 0, chg ? 1 : 0, next, (s_wake_pir && !s_low_batt) ? 1 : 0);
+	return snprintf(buf, cap, ",\"batt_mv\":%u,\"batt_pct\":%u,\"usb\":%u,\"charging\":%u,\"sleep_min\":%u,\"wake_pir\":%u,\"reset\":%u",
+			mv, batt_pct(mv, chg), usb_present() ? 1 : 0, chg ? 1 : 0, next, (s_wake_pir && !s_low_batt) ? 1 : 0, s_boot_reason);
+}
+
+/* An OTA writes flash for ~30 s and the bootloader then installs the image with no rollback: not on a
+ * nearly empty battery (a brownout there needs the UART header). */
+bool power_ota_ok(void)
+{
+	return usb_present() || batt_pct(power_batt_mv(), false) >= POWER_LOW_BATT_PCT;
 }
 
 /* ---- smart RTC schedule (fw 0.25) ---- */
@@ -313,6 +328,29 @@ void power_activity(void)
 	s_last_activity_ms = rtos_get_time();
 }
 
+/* A press or motion: someone is at the door, so the configured idle time applies (a timed wake that
+ * sees nobody sleeps POWER_IDLE_MIN_S after its reports and HA's snapshot). A press also restarts the
+ * awake cap, so a ring late in a long awake session is not cut 30 s later; motion does not (a PIR that
+ * keeps firing would chain it for ever). ISR-safe. */
+void power_user_event(bool press)
+{
+	s_quiet = false;
+	if (press)
+		s_awake_since_ms = rtos_get_time();
+	power_activity();
+}
+
+/* Heartbeat task, every 30 s. A sleep sequence that hangs (a module that never lets go in
+ * app_power_prepare_sleep()) would leave the device awake with the sleep task stuck in it. */
+void power_tick(void)
+{
+	if (s_sleeping && rtos_get_time() - s_sleep_start_ms > POWER_SLEEP_STUCK_MS) {
+		os_printf("[pwr] sleep sequence stuck: rebooting\r\n");
+		rtos_delay_milliseconds(100);
+		bk_reboot();
+	}
+}
+
 bool power_take_wake_event(char *reason, int cap)
 {
 	if (!s_wake_pending)
@@ -327,32 +365,11 @@ bool power_wake_pending(void)
 	return s_wake_pending;
 }
 
-static const char *reset_reason_str(uint32_t r)
-{
-	switch (r) {
-	case RESET_SOURCE_POWERON: return "power on";
-	case RESET_SOURCE_REBOOT: return "reboot";
-	case RESET_SOURCE_WATCHDOG: return "watchdog";
-	case RESET_SOURCE_DEEPPS_GPIO: return "deepsleep gpio";
-	case RESET_SOURCE_DEEPPS_RTC: return "deepsleep rtc";
-	case RESET_SOURCE_DEEPPS_USB: return "deepsleep usb";
-	case RESET_SOURCE_NMI_WDT: return "nmi watchdog";
-	case RESET_SOURCE_HARD_FAULT: return "hard fault";
-	default: return "other";
-	}
-}
-
-static bool reset_reason_is_crash(uint32_t r)
-{
-	return r == RESET_SOURCE_WATCHDOG || r == RESET_SOURCE_HARD_FAULT || r == RESET_SOURCE_MPU_FAULT
-	       || r == RESET_SOURCE_BUS_FAULT || (r >= RESET_SOURCE_CRASH_ILLEGAL_JUMP && r <= RESET_SOURCE_CRASH_ASSERT);
-}
-
 /* ---- the sleep sequence ---- */
 static void rtc_alarm_cb(aon_rtc_id_t id, uint8_t *name_p, void *param)
 {
 	/* Only reached if the deep sleep did not happen (otherwise the SoC resets): nothing to do, the
-	 * failure path below has already cleaned up. ISR context: no printing. */
+	 * failure path below reboots. ISR context: no printing. */
 }
 
 static bk_err_t arm_rtc_wake(uint32_t minutes)
@@ -390,22 +407,28 @@ static const char *module_name(pm_power_module_name_e m)
 	}
 }
 
-/* Returns only if the deep sleep did not happen. */
-static void power_do_sleep(const char *why)
+/* Does not return: the SoC resets on wake, and a sleep that did not happen ends in a reboot.
+ * min_minutes: a floor for the RTC interval (0 = the schedule alone). */
+static void power_do_sleep(const char *why, uint32_t min_minutes)
 {
 	const pm_power_module_name_e need_off[] = {PM_POWER_MODULE_NAME_BTSP, PM_POWER_MODULE_NAME_WIFIP_MAC,
 						     PM_POWER_MODULE_NAME_AUDP, PM_POWER_MODULE_NAME_VIDP};
-	char swhy[96];
-	uint32_t minutes = power_wake_interval(swhy, sizeof(swhy)), i, t;
+	char swhy[96] = "rescue keepalive";
+	/* rescue mode: no schedule, no battery or light reading (nothing but Wi-Fi was started) */
+	uint32_t minutes = s_rescue ? POWER_KEEPALIVE_MIN : power_wake_interval(swhy, sizeof(swhy)), i, t;
 	bool wake_pir = s_wake_pir && !s_low_batt;   /* < 15 %: the PIR wake is forced off (reported in pwr status + the JSON) */
 	bk_err_t err;
 
+	if (minutes < min_minutes)
+		minutes = min_minutes;
+	s_sleep_start_ms = rtos_get_time();
 	s_sleeping = true;
 	os_printf("[pwr] sleeping (%s): wake on button%s%s, rtc in %u min (%s), batt %u mV\r\n", why,
-		  wake_pir ? " + pir" : "", ", usb plug, uart rx", minutes, swhy, power_batt_mv());
+		  wake_pir ? " + pir" : "", ", usb plug, uart rx", minutes, swhy, s_rescue ? 0 : power_batt_mv());
 
 	/* 1. peripherals off: amp, microSD (sd_prepare_sleep), LEDs, camera, sensor rails (app side), then Wi-Fi */
-	app_power_prepare_sleep();
+	if (!s_rescue)
+		app_power_prepare_sleep();
 	bk_wifi_sta_stop();
 	rtos_delay_milliseconds(500);
 
@@ -472,48 +495,82 @@ static void power_do_sleep(const char *why)
 	for (t = 0; t < 20; t++)
 		rtos_delay_milliseconds(500);
 
-	/* 6. still here: back out, stay awake for a while, reconnect */
-	os_printf("[pwr] deep sleep did not happen: staying awake %u min\r\n", POWER_FAIL_BACKOFF_MS / 60000);
-	bk_pm_sleep_mode_set(PM_MODE_DEFAULT);
-	bk_alarm_unregister(AON_RTC_ID_1, (uint8_t *)"pwrwake");
-	bk_gpio_unregister_wakeup_source(PIN_USB_PRESENT);
-	bk_gpio_unregister_lowpower_keep_status(PIN_USB_PRESENT);
-	db_pin_cfg(PIN_USB_PRESENT, GPIO_INPUT_ENABLE, GPIO_PULL_DISABLE);
-	if (wake_pir)
-		bk_gpio_unregister_wakeup_source(PIN_PWR_PIR);
-	s_fail_until_ms = rtos_get_time() + POWER_FAIL_BACKOFF_MS;
-	s_sleep_at_ms = 0;
-	app_wifi_reconnect();
-	power_activity();
-	s_sleeping = false;
+	/* 6. still here: the sleep did not happen. By now the rails, Wi-Fi, the PIR interrupt and the SD
+	 * worker are switched off, so start clean instead of backing out half-way (until 0.32 the back-out
+	 * left motion, the light sensor and SD saves dead). A plain reboot is not a crash boot: the next
+	 * attempt follows the normal boot hold. */
+	os_printf("[pwr] deep sleep did not happen: rebooting\r\n");
+	rtos_delay_milliseconds(100);
+	bk_reboot();
 }
 
 static void power_task(beken_thread_arg_t arg)
 {
+	bool usb_last = usb_present();
+
 	while (1) {
-		uint32_t now;
+		uint32_t now, idle;
+		bool usb;
 
 		rtos_delay_milliseconds(POWER_TASK_PERIOD_MS);
 		now = rtos_get_time();
 		if (s_sleep_at_ms && (int32_t)(now - s_sleep_at_ms) >= 0) {
 			s_sleep_at_ms = 0;
-			power_do_sleep("sleepnow");
+			power_do_sleep("sleepnow", 0);
 			continue;
 		}
-		if (!s_sleep_en || s_inhibit || now < POWER_BOOT_HOLD_MS)
+		usb = usb_present();
+		if (usb != usb_last) {   /* plug or unplug: a full idle period on the new supply, never a sleep sequence in the same second */
+			usb_last = usb;
+			s_awake_since_ms = now;
+			power_activity();
+		}
+		if (s_rescue) {   /* awake for an OTA after every wake and command, then back to sleep until the button, USB or the keepalive */
+			idle = now - s_last_activity_ms;
+			if (!usb && !net_ota_busy() && (int32_t)idle > POWER_MAX_AWAKE_MS)
+				power_do_sleep("rescue idle", 0);
 			continue;
-		if (s_fail_until_ms && (int32_t)(now - s_fail_until_ms) < 0)
+		}
+		if (!s_sleep_en || now < s_boot_hold_ms)
 			continue;
-		if (usb_present() && !s_force)
+		if (usb && !s_force)
+			continue;
+		/* On battery nothing keeps the device awake for good: not a busy flag that sticks, a client
+		 * that holds a socket or a poller that restarts the idle timer. Every wake is a fresh boot, so
+		 * this is the time awake. The one thing never cut is an OTA. */
+		if (!usb && !net_ota_busy() && now - s_awake_since_ms > POWER_MAX_AWAKE_MS) {
+			/* whatever held it awake is probably still there at the next timed wake: back off like a
+			 * low battery does, or a poller gets a fresh 30 minutes every 15 */
+			power_do_sleep("max awake", POWER_LOW_BATT_MIN);
+			continue;
+		}
+		if (s_backoff_until_ms && now < s_backoff_until_ms)
 			continue;
 		if (app_power_busy() || (s_wake_pending && app_power_got_ip())) {
 			s_last_activity_ms = now;
 			continue;
 		}
-		if (now - s_last_activity_ms < s_idle_s * 1000)
+		idle = now - s_last_activity_ms;
+		if ((int32_t)idle < 0)   /* a press or motion ISR moved the stamp past `now`: that is activity, not 49 days of idle */
+			idle = 0;
+		if (idle < (s_quiet ? POWER_IDLE_MIN_S : s_idle_s) * 1000)
 			continue;
-		power_do_sleep("idle");
+		power_do_sleep("idle", 0);
 	}
+}
+
+/* Rescue mode (rescue.c) starts none of the modules power_init() relies on, and until 0.32 it had no
+ * sleep at all: a boot-crash bug on battery ended with an empty pack. Only the task and the USB pin. */
+void power_rescue_start(void)
+{
+	beken_thread_t t;
+
+	s_rescue = true;
+	s_boot_reason = bk_misc_get_reset_reason();
+	db_pin_cfg(PIN_USB_PRESENT, GPIO_INPUT_ENABLE, GPIO_PULL_DISABLE);
+	power_activity();
+	if (rtos_create_thread(&t, BEKEN_APPLICATION_PRIORITY, "power", power_task, 4096, NULL) != BK_OK)
+		os_printf("[pwr] task failed\r\n");
 }
 
 void power_init(void)
@@ -562,19 +619,23 @@ void power_init(void)
 	} else if (s_boot_reason == RESET_SOURCE_DEEPPS_RTC) {
 		os_strlcpy(s_wake_reason, "rtc", sizeof(s_wake_reason));
 		s_wake_pending = true;
-	} else if (reset_reason_is_crash(s_boot_reason)) {
-		/* a crash in the sleep sequence must not become a reboot loop on battery */
-		s_inhibit = true;
-		s_inhibit_why = "crash boot";
+		s_quiet = true;
+	} else if (rescue_is_crash(s_boot_reason)) {
+		/* A crash in the sleep sequence must not become a fast reboot loop on battery, so no automatic
+		 * sleep for a while. Bounded: until 0.32 this lasted the whole boot, and one crash boot kept
+		 * the device awake until the battery was empty (seen in the field, 2026-11-16 to 23). */
+		s_backoff_until_ms = POWER_BACKOFF_MS;
 	}
+	if (s_quiet)
+		s_boot_hold_ms = POWER_WAKE_HOLD_MS;   /* a timed wake has reports to send and nobody to wait for; a press or motion wake keeps the long hold (time to open the live view) */
 	power_activity();
 	{
 		char sv[48];
 		sched_str(sv, sizeof(sv));
-		os_printf("[pwr] boot: %s%s%s | batt %u mV usb %d chg %d | sleep %s idle %u s wake_pir %s snap_min %u force %s sched %s%s\r\n",
-			  reset_reason_str(s_boot_reason), s_wake_pending ? " wake=" : "", s_wake_pending ? s_wake_reason : "",
+		os_printf("[pwr] boot: %s (0x%x)%s%s | batt %u mV usb %d chg %d | sleep %s idle %u s wake_pir %s snap_min %u force %s sched %s%s\r\n",
+			  reset_reason_str(s_boot_reason), s_boot_reason, s_wake_pending ? " wake=" : "", s_wake_pending ? s_wake_reason : "",
 			  power_batt_mv(), usb_present(), charging(), s_sleep_en ? "on" : "off", s_idle_s, s_wake_pir ? "on" : "off",
-			  s_snap_min, s_force ? "on" : "off", sv, s_inhibit ? " (auto sleep inhibited: crash boot)" : "");
+			  s_snap_min, s_force ? "on" : "off", sv, s_backoff_until_ms ? " (crash boot: no auto sleep for 10 min)" : "");
 	}
 	if (rtos_create_thread(&t, BEKEN_APPLICATION_PRIORITY, "power", power_task, 4096, NULL) != BK_OK)
 		os_printf("[pwr] task failed\r\n");
@@ -592,20 +653,19 @@ static void pwr_status(void)
 {
 	uint32_t now = rtos_get_time(), adc = batt_adc_mv(), mv = adc * s_bratio / 100;
 	bool chg = charging();
-	uint32_t hold = now < POWER_BOOT_HOLD_MS ? (POWER_BOOT_HOLD_MS - now) / 1000 : 0;
+	uint32_t hold = now < s_boot_hold_ms ? (s_boot_hold_ms - now) / 1000 : 0;
 	char sv[48], why[96];
 	uint32_t next = power_wake_interval(why, sizeof(why));
 
 	sched_str(sv, sizeof(sv));
-	db_reply("[pwr] batt %u mV %u%% (adc%u %u mV x%u.%02u)%s usb %d chg %d | sleep %s force %s idle %u s wake_pir %s%s snap_min %u"
-		 " | sched %s -> next %u min (%s) | up %u s hold %u s idle %u s busy %d%s%s%s | boot %s%s%s\r\n",
+	db_reply("[pwr] batt %u mV %u%% (adc%u %u mV x%u.%02u)%s usb %d chg %d | sleep %s force %s idle %u s%s wake_pir %s%s snap_min %u"
+		 " | sched %s -> next %u min (%s) | up %u s hold %u s idle %u s busy %d%s | boot %s (0x%x)%s%s\r\n",
 		 mv, batt_pct(mv, chg), s_bchan, adc, s_bratio / 100, s_bratio % 100, s_batt_cached ? " (cached: sd power)" : "", usb_present(), chg,
-		 s_sleep_en ? "on" : "off", s_force ? "on" : "off", s_idle_s, s_wake_pir ? "on" : "off",
+		 s_sleep_en ? "on" : "off", s_force ? "on" : "off", s_idle_s, s_quiet ? " (timed wake: 20)" : "", s_wake_pir ? "on" : "off",
 		 s_wake_pir && s_low_batt ? " (FORCED OFF: battery)" : "", s_snap_min, sv, next, why,
 		 now / 1000, hold, (now - s_last_activity_ms) / 1000, app_power_busy(),
-		 s_inhibit ? " INHIBITED " : "", s_inhibit ? s_inhibit_why : "",
-		 s_sleep_at_ms ? " sleepnow pending" : (s_fail_until_ms && (int32_t)(now - s_fail_until_ms) < 0 ? " backoff" : ""),
-		 reset_reason_str(s_boot_reason), s_wake_reason[0] ? " wake=" : "", s_wake_reason);
+		 s_sleep_at_ms ? " sleepnow pending" : (s_backoff_until_ms && now < s_backoff_until_ms ? " crash-boot backoff" : ""),
+		 reset_reason_str(s_boot_reason), s_boot_reason, s_wake_reason[0] ? " wake=" : "", s_wake_reason);
 }
 
 void cli_pwr_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
@@ -622,12 +682,14 @@ void cli_pwr_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv
 		db_kv_set(KV_PWR_FORCE, b ? "1" : "0");
 		db_reply("[pwr] sleep force %s (sleep even on USB)\r\n", b ? "on" : "off");
 	} else if (os_strcmp(argv[1], "sleep") == 0 && argc >= 3 && parse_onoff(argv[2], &b)) {
+		if (b && !s_sleep_en)
+			s_awake_since_ms = rtos_get_time();   /* the awake cap does not count the time sleep was off */
 		s_sleep_en = b;
 		db_kv_set(KV_PWR_SLEEP, b ? "1" : "0");
 		if (!b)
 			s_sleep_at_ms = 0;   /* also cancels a pending sleepnow */
 		db_reply("[pwr] automatic sleep %s%s\r\n", b ? "on" : "off",
-			 b && rtos_get_time() < POWER_BOOT_HOLD_MS ? " (first sleep after the 120 s boot hold)" : "");
+			 b && rtos_get_time() < s_boot_hold_ms ? " (first sleep after the boot hold)" : "");
 	} else if (os_strcmp(argv[1], "idle") == 0 && argc >= 3) {
 		v = os_strtoul(argv[2], NULL, 10);
 		if (v < POWER_IDLE_MIN_S)

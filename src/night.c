@@ -328,7 +328,7 @@ void night_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **ar
 	}
 }
 
-static const char *reset_reason_str(uint32_t r)
+const char *reset_reason_str(uint32_t r)
 {
 	switch (r) {
 	case RESET_SOURCE_POWERON: return "power-on";
