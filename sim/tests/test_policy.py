@@ -123,3 +123,27 @@ def test_policy_pull_applies_whitelisted_keys(fast_sim, sink, tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_tz_rule_from_the_policy_and_by_hand(fast_sim, tmp_path):
+    """0.34: `sd tz` takes a POSIX rule (daylight saving) or minutes; the policy file's "tz" applies it."""
+    sim = fast_sim
+    assert sim.cmd("sd tz CET-1CEST,M3.5.0,M10.5.0/3").startswith("ok\n[sd] tz CET-1CEST,M3.5.0,M10.5.0/3: now +")
+    assert sim.state_json()["kv"]["db_sd_tz"] == "CET-1CEST,M3.5.0,M10.5.0/3"
+    assert sim.cmd("sd tz 60").startswith("ok\n[sd] tz 60: now +60 min")
+    for bad in ("CET", "CET-1CEST", "CET-1CEST,J60,J300", "2000", "x" * 60):
+        assert sim.cmd("sd tz " + bad).startswith("ok\n[sd] tz POSIX-RULE | MIN"), bad
+    assert sim.state_json()["kv"]["db_sd_tz"] == "60"
+    (tmp_path / "policy.json").write_text(json.dumps({"rev": 1, "tz": "EST5EDT,M3.2.0,M11.1.0"}))
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
+    handler.log_message = lambda *a: None  # type: ignore[attr-defined]
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        sim.cmd("pwr policy http://127.0.0.1:%d/policy.json" % srv.server_address[1])
+        assert "(1 changed 0 same)" in sim.cmd("pwr policy pull")
+        assert sim.state_json()["kv"]["db_sd_tz"] == "EST5EDT,M3.2.0,M11.1.0"
+        assert "(0 changed 1 same)" in sim.cmd("pwr policy pull")
+    finally:
+        srv.shutdown()
+        srv.server_close()

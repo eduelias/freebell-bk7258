@@ -35,11 +35,15 @@
  *   The ring/motion paths only push a job into its queue (never block). `sd ls` and `sd status`
  *   run in the caller with a 500 ms mutex timeout.
  * Time: a tiny SNTP client (UDP/123, KV db_sd_ntp, default pool.ntp.org) once the network is up,
- *   re-synced every 6 h; `sd time EPOCH` sets it by hand. File names use local time via
- *   db_sd_tz (minutes east of UTC, default 0); without a time source the name carries the uptime.
+ *   re-synced every 6 h; `sd time EPOCH` sets it by hand. Until SNTP answers, the Date header of the
+ *   boot-time policy reply from Home Assistant sets it (0.34, sd_time_hint). Local time (file names, FAT
+ *   stamps, the power schedule) follows db_sd_tz: a POSIX TZ rule with daylight saving (wallclock.h), or
+ *   the old minutes east of UTC; HA's policy file sends its own zone as "tz". Without a time source the
+ *   name carries the uptime.
  */
 #include <common/bk_include.h>
 #include "sdcard.h"
+#include "wallclock.h"   /* civil dates, POSIX TZ rules, HTTP dates (pure C, host-tested) */
 #include "board.h"
 #include "applog.h"   /* last: our os_printf lines go to the RAM log ring (policy.c) */
 
@@ -101,7 +105,7 @@ extern void bk_sdio_clk_gate_config(uint32_t enable);
 /* KV "db_sd_pins" (<= 0.24.1, SDIO pin group) is gone: GPIO 14/15/16 would double-map the SDIO functions
  * and GPIO 15 is the USB-present input (power.c). The slot is on GPIO 2/3/4, proven 2026-10-04. */
 #define KV_SD_NTP  "db_sd_ntp"    /* SNTP server, default pool.ntp.org */
-#define KV_SD_TZ   "db_sd_tz"     /* minutes east of UTC for file names, default 0 */
+#define KV_SD_TZ   "db_sd_tz"     /* POSIX TZ string (wallclock.h), or the old minutes east of UTC; default 0 = UTC */
 
 #define SD_VOL "1:"
 #define SD_DIR SD_VOL "/doorbell"
@@ -177,7 +181,8 @@ static uint32_t s_keep_s = SD_KEEP_DEFAULT_S;
 static uint32_t s_pre_flags = SD_PRE_DEFAULT_FLAGS, s_pre_gap_ms = SD_PRE_DEFAULT_GAP_MS;
 static bool s_cpu_voted;                /* PM_DEV_ID_SDIO vote held while the card is in use */
 static char s_ntp_host[40] = "pool.ntp.org";
-static int s_tz_min;
+static wc_tz_t s_tz;                    /* local time: file names, FAT stamps, the power schedule */
+static char s_tz_str[48] = "0";
 
 /* state */
 static beken_queue_t s_queue;
@@ -258,7 +263,16 @@ static int sd_atoi(const char *s)
 
 /* ---- wall clock ---- */
 
-static void sd_civil(uint32_t secs, int *y, int *m, int *d, int *hh, int *mm, int *ss);
+/* UTC -> local seconds under the time-zone rule (daylight saving included) */
+static uint32_t local_s(uint32_t utc)
+{
+	return (uint32_t)((int64_t)utc + wc_tz_offset(&s_tz, utc));
+}
+
+static int tz_now_min(void)
+{
+	return wc_tz_offset(&s_tz, sd_time_now()) / 60;
+}
 
 bool app_time_local(int *hh, int *mm)
 {
@@ -267,7 +281,7 @@ bool app_time_local(int *hh, int *mm)
 
 	if (!s_time_valid || !now)
 		return false;
-	sd_civil(now + (uint32_t)(s_tz_min * 60), &y, &m, &d, hh, mm, &ss);
+	wc_civil(local_s(now), &y, &m, &d, hh, mm, &ss);
 	return true;
 }
 
@@ -310,24 +324,17 @@ static void sd_time_set(uint32_t epoch, const char *src)
 	s_time_valid = true;
 }
 
-/* days since 1970-01-01 -> civil date (Howard Hinnant's civil_from_days, 32-bit) */
-static void sd_civil(uint32_t secs, int *y, int *m, int *d, int *hh, int *mm, int *ss)
+/* A second-accurate time from somewhere else (the HTTP Date of Home Assistant's policy reply): used until
+ * SNTP answers, which on a doorbell firewalled to its HA host may be never. */
+void sd_time_hint(uint32_t epoch, const char *src)
 {
-	uint32_t days = secs / 86400, rem = secs % 86400;
-	uint32_t z = days + 719468;
-	uint32_t era = z / 146097;
-	uint32_t doe = z - era * 146097;
-	uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-	uint32_t yy = yoe + era * 400;
-	uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-	uint32_t mp = (5 * doy + 2) / 153;
+	if (!s_time_valid || os_strcmp(s_time_src, "ntp") != 0)
+		sd_time_set(epoch, src);
+}
 
-	*hh = (int)(rem / 3600);
-	*mm = (int)((rem % 3600) / 60);
-	*ss = (int)(rem % 60);
-	*d = (int)(doy - (153 * mp + 2) / 5 + 1);
-	*m = (int)(mp < 10 ? mp + 3 : mp - 9);
-	*y = (int)(yy + (*m <= 2 ? 1 : 0));
+const char *sd_tz_get(void)
+{
+	return s_tz_str;
 }
 
 static void sd_time_str(char *out, int cap)
@@ -339,7 +346,7 @@ static void sd_time_str(char *out, int cap)
 		snprintf(out, cap, "unsynced");
 		return;
 	}
-	sd_civil(now + (uint32_t)(s_tz_min * 60), &y, &m, &d, &hh, &mm, &ss);
+	wc_civil(local_s(now), &y, &m, &d, &hh, &mm, &ss);
 	snprintf(out, cap, "%04d-%02d-%02d %02d:%02d:%02d", y, m, d, hh, mm, ss);
 }
 
@@ -390,7 +397,7 @@ static int sd_ntp_sync(void)
 	{
 		char ts[24];
 		sd_time_str(ts, sizeof(ts));
-		os_printf("[sd] ntp: time %s (tz %d min)\r\n", ts, s_tz_min);
+		os_printf("[sd] ntp: time %s (tz %s, %+d min)\r\n", ts, s_tz_str, tz_now_min());
 	}
 	return 0;
 }
@@ -406,7 +413,7 @@ DWORD get_fattime(void)
 
 	if (!now)
 		return ((DWORD)(2017 - 1980) << 25) | ((DWORD)5 << 21) | ((DWORD)1 << 16);
-	sd_civil(now + (uint32_t)(s_tz_min * 60), &y, &m, &d, &hh, &mm, &ss);
+	wc_civil(local_s(now), &y, &m, &d, &hh, &mm, &ss);
 	return ((DWORD)(y - 1980) << 25) | ((DWORD)m << 21) | ((DWORD)d << 16)
 	       | ((DWORD)hh << 11) | ((DWORD)mm << 5) | ((DWORD)ss >> 1);
 }
@@ -1125,7 +1132,7 @@ static void sd_make_name(char *out, int cap, const char *event, uint32_t ev_ms, 
 	sd_sanitize(ev, sizeof(ev), event);
 	if (now) {
 		int y, m, d, hh, mm, ss;
-		sd_civil(now - age_s + (uint32_t)(s_tz_min * 60), &y, &m, &d, &hh, &mm, &ss);
+		wc_civil(local_s(now - age_s), &y, &m, &d, &hh, &mm, &ss);
 		snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", y, m, d, hh, mm, ss);
 	} else {
 		snprintf(stamp, sizeof(stamp), "up%08u", ev_ms / 1000);
@@ -1632,7 +1639,7 @@ static void sd_worker(beken_thread_arg_t arg)
 
 void sd_init(void)
 {
-	char v[40];
+	char v[48];   /* = s_tz_str */
 
 	if (kv_get(KV_SD_AUTO, v, sizeof(v)))
 		s_auto = v[0] != '0';
@@ -1667,8 +1674,12 @@ void sd_init(void)
 		s_chain_fails = (uint32_t)sd_atoi(v);
 	if (kv_get(KV_SD_NTP, v, sizeof(v)))
 		os_strlcpy(s_ntp_host, v, sizeof(s_ntp_host));
-	if (kv_get(KV_SD_TZ, v, sizeof(v)))
-		s_tz_min = sd_atoi(v);
+	if (kv_get(KV_SD_TZ, v, sizeof(v))) {
+		if (wc_tz_parse(v, &s_tz))
+			os_strlcpy(s_tz_str, v, sizeof(s_tz_str));
+		else
+			os_printf("[sd] tz '%s' in KV is not valid: UTC\r\n", v);
+	}
 	if (rtos_init_mutex(&s_fs_mutex) != BK_OK || rtos_init_queue(&s_queue, "sdq", sizeof(sd_job_t), SD_QUEUE_LEN) != BK_OK) {
 		os_printf("[sd] init failed (mutex/queue)\r\n");
 		s_queue = NULL;
@@ -1678,9 +1689,9 @@ void sd_init(void)
 		os_printf("[sd] worker thread failed\r\n");
 		return;
 	}
-	os_printf("[sd] %s, auto %s, keep %u s, pins 2/3/4, pwr %d (card on the camera supply, mounted on demand), ntp %s, tz %d\r\n",
+	os_printf("[sd] %s, auto %s, keep %u s, pins 2/3/4, pwr %d (card on the camera supply, mounted on demand), ntp %s, tz %s\r\n",
 		  SD_HAVE_HOST ? "sd host + fatfs" : "NO SD HOST IN THIS BUILD", s_auto ? "on" : "off", s_keep_s, s_pwr_pin,
-		  s_ntp_host, s_tz_min);
+		  s_ntp_host, s_tz_str);
 }
 
 /* power.c, before deep sleep (power task context): unmount + power off through the worker so no
@@ -1762,16 +1773,16 @@ static void sd_cmd_status(void)
 	if (s_tripped || s_chain_fails)
 		app_reply("[sd] BREAKER %s%s%s (gave up in a row: %u of %u; `sd reset` closes it)\r\n", s_tripped ? "OPEN: " : "closed", s_trip_why,
 			  s_card_lost ? " | card lost" : "", s_chain_fails, SD_TRIP_FAILS);
-	app_reply("[sd] auto %s keep %u s pwr %d pre %u,%u pins %u/%u/%u time %s (%s, ntp %u/%u %s tz %d)%s%s: %s\r\n",
+	app_reply("[sd] auto %s keep %u s pwr %d pre %u,%u pins %u/%u/%u time %s (%s, ntp %u/%u %s tz %s %+d min)%s%s: %s\r\n",
 		  s_auto ? "on" : "off", s_keep_s, s_pwr_pin, s_pre_flags, s_pre_gap_ms, p[0], p[1], p[2], ts, s_time_src, s_ntp_ok,
-		  s_ntp_tries, s_ntp_host, s_tz_min, s_busy ? " BUSY" : "", s_sleep ? " SLEEP" : "", s_result);
+		  s_ntp_tries, s_ntp_host, s_tz_str, tz_now_min(), s_busy ? " BUSY" : "", s_sleep ? " SLEEP" : "", s_result);
 	if (s_trace[0])
 		app_reply("[sd] bringup: %s\r\n", s_trace);
 }
 
 void cli_sd_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
 {
-	char buf[16];
+	char buf[24];   /* sd_time_str */
 	uint32_t id;
 
 	if (argc < 2 || os_strcmp(argv[1], "status") == 0) {
@@ -1883,10 +1894,17 @@ void cli_sd_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
 		kv_set(KV_SD_NTP, s_ntp_host);
 		app_reply("[sd] ntp server %s (`sd sync` to try now)\r\n", s_ntp_host);
 	} else if (argc >= 3 && os_strcmp(argv[1], "tz") == 0) {
-		s_tz_min = sd_atoi(argv[2]);
-		snprintf(buf, sizeof(buf), "%d", s_tz_min);
-		kv_set(KV_SD_TZ, buf);
-		app_reply("[sd] tz offset %d min\r\n", s_tz_min);
+		wc_tz_t t;
+		if (os_strlen(argv[2]) >= sizeof(s_tz_str) || !wc_tz_parse(argv[2], &t)) {
+			app_reply("[sd] tz POSIX-RULE | MIN: e.g. CET-1CEST,M3.5.0,M10.5.0/3 (Amsterdam: the last line of the tzfile;"
+				  " POSIX counts west, CET-1 = UTC+1), or minutes east of UTC without daylight saving (60)\r\n");
+			return;
+		}
+		s_tz = t;
+		os_strlcpy(s_tz_str, argv[2], sizeof(s_tz_str));
+		kv_set(KV_SD_TZ, s_tz_str);
+		sd_time_str(buf, sizeof(buf));
+		app_reply("[sd] tz %s: now %+d min, local %s\r\n", s_tz_str, tz_now_min(), buf);
 	} else if (argc >= 3 && os_strcmp(argv[1], "time") == 0) {
 		uint32_t e = os_strtoul(argv[2], NULL, 10);
 		char ts[24];
@@ -1896,7 +1914,7 @@ void cli_sd_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
 		}
 		sd_time_set(e, "manual");
 		sd_time_str(ts, sizeof(ts));
-		app_reply("[sd] time set: %s (tz %d)\r\n", ts, s_tz_min);
+		app_reply("[sd] time set: %s (tz %s)\r\n", ts, s_tz_str);
 	} else if (os_strcmp(argv[1], "sync") == 0) {
 		char ts[24];
 		id = sd_submit(JOB_NTP, NULL, 100);

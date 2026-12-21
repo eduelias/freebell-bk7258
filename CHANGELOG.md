@@ -4,6 +4,28 @@ Versions are the `FW_VERSION` in `src/version.h` (`project/main/app_main.c` befo
 report JSON and in `sys info`). Dates are 2026 unless stated; most of this was written between 2026-10-01 and
 2026-10-03.
 
+## 0.34.0
+Local time with daylight saving, and a clock that is right right after every wake, for anyone using the
+firmware (not only with Home Assistant).
+
+- **`sd tz` takes a POSIX TZ rule** (`src/wallclock.c`), e.g. `CET-1CEST,M3.5.0,M10.5.0/3` for
+  Amsterdam: the same string glibc uses and the last line of every tzfile
+  (`tail -1 /usr/share/zoneinfo/Europe/Amsterdam`). Local time (SD file names, FAT stamps, the power
+  schedule's day/night by clock) switches at the zone's own daylight-saving dates. A plain number is
+  still the old fixed offset in minutes east (`sd tz 60`); the stored value keeps working. The author's
+  device had `120` (summer time) since October, so its schedule ran an hour early all winter.
+- **Home Assistant sends its zone.** `doorbell_policy.py` adds `"tz"` to `policy.json`: HA's time
+  zone (Settings > System > General) turned into its POSIX rule from the tzfile, so a policy pull sets
+  `sd tz` with nothing typed on the device. Re-run the policy writer once after updating the script.
+- **The clock comes from Home Assistant too.** The Date header of the boot-time policy reply sets the
+  clock when SNTP has not (yet): right after every wake instead of 15 s later, and at all on a doorbell
+  that is firewalled to its HA host as the security notes advise (SNTP to pool.ntp.org then never
+  answers; `sd ntp <router-ip>` is the other way out). SNTP still wins once it answers.
+- `wc_civil()` moved from sdcard.c to wallclock.c. `sim/tests/test_wallclock.py` compiles the C on the
+  host and checks it against the tz database (13 zones incl. southern-hemisphere, 30-minute and
+  negative-time rules, 2027-2037, every transition) and Python's HTTP dates; the simulator's port of
+  the rule is checked against the same data.
+
 ## 0.33.3
 - **The first ring after boot is reported.** The 10 s report limiter started at 0, so a press in the
   first 10 s of uptime played the chime but sent no webhook (a visitor whose approach woke the device by

@@ -73,7 +73,7 @@ def test_formal_models_match_the_c_source():
         "rtsp.c": "if (cl < 0 || cl > (int)sizeof(c->rx) - 1 - hl) {",
         "net.c": "static volatile uint32_t s_last_ring_report_ms = 0u - 10001u;",
         "net.c ": "if (now - s_last_ring_report_ms > 10000) {",
-        "sdcard.c": "uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;",
+        "wallclock.c": "uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;",
     }
     for f, line in lines.items():
         assert line in (REPO / "src" / f.strip()).read_text(), "%s changed: update formal/ (%s)" % (f.strip(), line)

@@ -49,7 +49,7 @@ SDK's `sd_card` / `sdio_host` / `fatfs` logs.
 | `sd pins` | removed in 0.24.2 (GPIO 14/15/16 double-mapped the SDIO host and GPIO 15 is the charging input); SDIO is fixed at GPIO 2/3/4 | |
 | `sd power on\|off` | drive the power pin directly (diagnostic) | |
 | `sd ntp HOST` | SNTP server (name or IP) | `db_sd_ntp` default `pool.ntp.org` |
-| `sd tz MIN` | minutes east of UTC for file names/timestamps (Amsterdam: 120 in summer, 60 in winter) | `db_sd_tz` default `0` |
+| `sd tz RULE\|MIN` | local time: POSIX TZ rule with daylight saving (0.34, `CET-1CEST,M3.5.0,M10.5.0/3`) or minutes east of UTC | `db_sd_tz` default `0` |
 | `sd time EPOCH` | set the clock by hand (unix seconds UTC) | |
 | `sd sync` | SNTP query now, waits up to 6 s | |
 

@@ -99,7 +99,7 @@ or a boot with an empty slot. The state is in KV (`db_sd_trip`, `db_sd_fails`).
 | `sd power on\|off` | drive the power pin directly and pin it (diagnostic; refused while the card is in use) | |
 | `sd probe [cmd\|pins\|lines\|regs]` | host-level diagnostics without FatFs, run in the worker. `pins`: apply the SDIO pins and reply the AON config word / function-select nibble of CLK/CMD/DAT0, GPIO 6 (+ level) and GPIO 13 (+ level), plus the sys clock registers. `lines`: each SDIO pin as a plain input with pull-up then pull-down (1/0 = floating, 0/0 = held low = unpowered card or short, 1/1 = held high). `cmd` (default): power pin high 500 ms if set, pins, `bk_sdio_host_init` 100 kHz 1-bit, SDIO host registers, then CMD0, CMD0, CMD8 (0x1AA), CMD55, CMD1 (MMC), each with its return code (`-14594` = response timeout), response word or raw status register, `LATE` when the response arrived after the driver's wait; `regs` = init + registers only. Needs the card unmounted and the camera open (or `pin out 28 1`), otherwise the card is unpowered and every command but CMD0 times out | |
 | `sd ntp HOST` / `sd sync` | SNTP server / query now | `db_sd_ntp`, pool.ntp.org |
-| `sd tz MIN` / `sd time EPOCH` | minutes east of UTC for names and FAT timestamps (e.g. Amsterdam 120 in summer, 60 in winter) / set the clock by hand | `db_sd_tz`, 0 |
+| `sd tz RULE\|MIN` / `sd time EPOCH` | local time for names, FAT timestamps and the power schedule: a POSIX TZ rule with daylight saving (`CET-1CEST,M3.5.0,M10.5.0/3` for Amsterdam; the last line of `/usr/share/zoneinfo/<zone>`; 0.34) or a fixed offset in minutes east; the HA policy file sends HA's own zone as `tz` / set the clock by hand | `db_sd_tz`, 0 |
 
 ## Status (2026-10-04 evening, v0.24.4)
 

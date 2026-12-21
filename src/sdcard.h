@@ -22,6 +22,10 @@ void sd_init(void);
 /* Queue an automatic snapshot for "ring" / "motion". Non-blocking, safe from any task. */
 void sd_on_event(const char *event);
 
+/* Wall clock (SNTP, or the HTTP Date of the policy reply until SNTP answers) and the local time-zone rule. */
+void sd_time_hint(uint32_t epoch, const char *src);   /* set the clock unless SNTP already did */
+const char *sd_tz_get(void);                          /* the `sd tz` rule as stored (POSIX TZ or minutes) */
+
 /* The `sd` command (see TESTPLAN-sd.md). */
 void cli_sd_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv);
 
