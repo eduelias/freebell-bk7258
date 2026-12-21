@@ -956,7 +956,9 @@ static int process_rx(rtsp_client_t *c)
 		hl = end + 4 - c->rx;
 		if ((v = hdr_find(c->rx, "Content-Length")))
 			cl = (int)os_strtoul(v, NULL, 10);
-		if (cl < 0 || hl + cl > (int)sizeof(c->rx) - 1) {
+		/* compare against the room left, never hl + cl: Content-Length 2147483647 wrapped the sum
+		 * negative and the memmove below faulted (0.32.1; proof in formal/Freebell/RtspLength.lean) */
+		if (cl < 0 || cl > (int)sizeof(c->rx) - 1 - hl) {
 			c->rxlen = 0;
 			return -1;
 		}

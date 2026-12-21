@@ -500,6 +500,12 @@ static void power_task(beken_thread_arg_t arg)
 			power_do_sleep("sleepnow");
 			continue;
 		}
+		/* a crash boot holds sleep off for 30 min, not forever: one watchdog reset after weeks used to keep
+		 * a battery device awake until it was flat. A crash in the sleep path now loops at most every 30 min. */
+		if (s_inhibit && now >= POWER_CRASH_INHIBIT_MS) {
+			s_inhibit = false;
+			os_printf("[pwr] crash-boot inhibit over after %u min: automatic sleep allowed again\r\n", POWER_CRASH_INHIBIT_MS / 60000);
+		}
 		if (!s_sleep_en || s_inhibit || now < POWER_BOOT_HOLD_MS)
 			continue;
 		if (s_fail_until_ms && (int32_t)(now - s_fail_until_ms) < 0)
@@ -565,7 +571,7 @@ void power_init(void)
 	} else if (reset_reason_is_crash(s_boot_reason)) {
 		/* a crash in the sleep sequence must not become a reboot loop on battery */
 		s_inhibit = true;
-		s_inhibit_why = "crash boot";
+		s_inhibit_why = "crash boot (30 min)";
 	}
 	power_activity();
 	{
@@ -574,7 +580,7 @@ void power_init(void)
 		os_printf("[pwr] boot: %s%s%s | batt %u mV usb %d chg %d | sleep %s idle %u s wake_pir %s snap_min %u force %s sched %s%s\r\n",
 			  reset_reason_str(s_boot_reason), s_wake_pending ? " wake=" : "", s_wake_pending ? s_wake_reason : "",
 			  power_batt_mv(), usb_present(), charging(), s_sleep_en ? "on" : "off", s_idle_s, s_wake_pir ? "on" : "off",
-			  s_snap_min, s_force ? "on" : "off", sv, s_inhibit ? " (auto sleep inhibited: crash boot)" : "");
+			  s_snap_min, s_force ? "on" : "off", sv, s_inhibit ? " (auto sleep inhibited for 30 min: crash boot)" : "");
 	}
 	if (rtos_create_thread(&t, BEKEN_APPLICATION_PRIORITY, "power", power_task, 4096, NULL) != BK_OK)
 		os_printf("[pwr] task failed\r\n");

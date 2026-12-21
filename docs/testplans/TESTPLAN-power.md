@@ -46,8 +46,9 @@ ring effects, OTA, a report waiting for Wi-Fi), and only after `idle` seconds wi
 HTTP request, press or motion. Before sleeping: amp off, LEDs off, camera closed, GPIO 28/5/6/9 low,
 `bk_wifi_sta_stop()`, GPIO 46 held low through the sleep. If the deep sleep does not happen within
 10 s the firmware backs out, reconnects Wi-Fi and refuses automatic sleep for 10 min. If the boot
-reason is a crash/watchdog, automatic sleep is inhibited for that boot (`pwr status` shows
-`INHIBITED crash boot`) so a bug in the sleep path cannot become a reboot loop on battery.
+reason is a crash/watchdog, automatic sleep is inhibited for the first 30 min of that boot (`pwr status` shows
+`INHIBITED crash boot (30 min)`; until 0.32.1 for the whole boot) so a bug in the sleep path cannot
+become a fast reboot loop on battery.
 
 ## Recovery (read before step 3)
 

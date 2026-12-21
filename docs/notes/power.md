@@ -84,7 +84,7 @@ Policy for automatic sleep: never before 120 s uptime, never on USB unless `forc
 busy (an HTTP client including HA's stream, spk/mic, ring effects, OTA, a pending report), only
 after `idle` seconds without a command, HTTP request, press or motion. Before sleeping: amplifier
 off, LEDs off, camera closed, GPIO 28/5/6/9 low, `bk_wifi_sta_stop`. A crash/watchdog boot inhibits
-automatic sleep; a sleep that does not happen backs out with a 10 min backoff.
+automatic sleep for 30 min of uptime (0.32.1; before, for the whole boot); a sleep that does not happen backs out with a 10 min backoff.
 
 ## Verified on hardware (v0.21.0/0.21.1)
 

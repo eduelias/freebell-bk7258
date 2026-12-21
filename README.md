@@ -290,6 +290,7 @@ PIR cooldown, night-light arbiter, sleep/wake cycle, OTA version bump and KV per
 | `scripts/` | `build.sh`, `build-remote.sh`, `flash.sh`, `release.sh`, `env.example` |
 | `tools/` | host-side Python: ROM flasher (`bkwrite.py`, `bkread.py`, `bkdump.py`, `bkreboot.py`, `linkcheck.py`), serial (`shell.py`, `serial_capture.py`), LAN (`dbcmd.py`, `smoke.py`: read-only before/after snapshot of a device, for checking an OTA), HA (`ha_generic_camera.py`), RTSP two-way audio test client (`rtsp_backchannel.py`), audio and pin-mapping helpers |
 | `sim/` | virtual doorbell + tests |
+| `formal/` | Lean 4 proofs of pure firmware logic: RTSP length check, ring limiter, rescue flags, battery curve, epoch to date ([formal/README.md](formal/README.md)) |
 | `docs/homeassistant/` | HA automation, package, TTS helper, policy file writer, setup guide |
 | `docs/notes/` | technical notes: [flashing](docs/notes/flashing.md), [camera](docs/notes/camera.md), [gpio-irq](docs/notes/gpio-irq.md), [pir](docs/notes/pir.md), [audio](docs/notes/audio.md), [night-light](docs/notes/night-light.md), [power](docs/notes/power.md), [sdcard](docs/notes/sdcard.md), [pin-mapping](docs/notes/pin-mapping.md), [sdk-patches](docs/notes/sdk-patches.md), [bench-setup](docs/notes/bench-setup.md), [remote-build](docs/notes/remote-build.md) |
 | `docs/testplans/` | per-feature test plans with measured results ([index](docs/testplans/README.md)) |
@@ -323,7 +324,7 @@ PIR cooldown, night-light arbiter, sleep/wake cycle, OTA version bump and KV per
 Issues and pull requests are welcome, in particular reports from other IP10B/IP108 boards (pin
 differences, sensor variants), a photo for `docs/img/`, and the hardening items above. Keep
 hardware-touching changes behind a test plan like the ones in `docs/testplans/`; the simulator
-suite must stay green. Built on Beken's Armino SDK and AVDK; the OV9650 driver follows Beken's
+suite must stay green, and so must `lake build` in `formal/`. Built on Beken's Armino SDK and AVDK; the OV9650 driver follows Beken's
 `dvp_ov2640.c` and programs the sensor configuration the shipped firmware uses. Full credits and
 licences of the included third-party files: [NOTICE](NOTICE).
 

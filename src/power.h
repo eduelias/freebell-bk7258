@@ -18,6 +18,7 @@
 
 #define POWER_BOOT_HOLD_MS     (120 * 1000)   /* no automatic sleep before this uptime */
 #define POWER_SLEEPNOW_GRACE_MS (10 * 1000)   /* `pwr sleepnow`: let the TCP reply out first */
+#define POWER_CRASH_INHIBIT_MS (30 * 60 * 1000)   /* after a crash boot: no automatic sleep before this uptime (0.32.1; was the whole boot) */
 
 /* ---- implemented in power.c ---- */
 void power_init(void);                  /* load KV, configure the status pins, decode the wake reason, start the task */

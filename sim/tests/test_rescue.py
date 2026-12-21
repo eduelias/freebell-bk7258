@@ -40,3 +40,34 @@ def test_forced_rescue_and_ota_clears(fast_sim, sink):
     assert "forced on" in sim.cmd("rescue")
     sim.cmd("ota http://127.0.0.1:9/none.rbl")                     # an OTA attempt clears count + forced flag
     assert "forced off" in sim.cmd("rescue")
+
+
+def test_rescue_on_then_off_in_one_boot_leaves_no_forced_flag(fast_sim, sink):
+    """0.32.1: rescue_clear() cleared the KV flag only when this boot was forced, so the next boot was rescue."""
+    sim = fast_sim
+    sim.cmd("rescue on")
+    assert "crash count cleared" in sim.cmd("rescue off")
+    assert sim.state_json()["kv"]["db_rescue"] == "0"
+    mark = sink.mark()
+    sim.cmd("reboot")
+    assert sink.wait_for("boot", 10, since=mark)
+    assert "normal" in sim.cmd("rescue")
+
+
+def test_crash_boot_inhibits_sleep_for_30_min_only(fast_sim, sink):
+    """0.32.1: a crash boot used to block automatic sleep until the next reboot."""
+    sim = fast_sim
+    sim.cmd("pwr sched off")
+    sim.cmd("pwr snap_min 1440")                                   # no RTC wake during the test
+    sim.cmd("pwr sleep on")
+    sim.cmd("pwr idle 20")
+    mark = sink.mark()
+    sim.cmd("rescue crash")
+    assert wait_until(lambda: not port_open(sim.tcp), 5)
+    sink.wait_for("boot", 10, since=mark)
+    assert "INHIBITED crash boot (30 min)" in sim.cmd("pwr status")
+    sim.ctl_cmd("sim usb off")                                     # on USB it would never sleep anyway
+    sim.ctl_cmd("sim time 400")                                    # 1 s real = 400 s: past boot hold + idle, inside 30 min
+    assert not wait_until(lambda: not port_open(sim.tcp), 2), "slept inside the 30 min crash inhibit"
+    sim.ctl_cmd("sim time 4000")                                   # reaches 1800 s within ~0.5 s
+    assert wait_until(lambda: not port_open(sim.tcp), 5), "still awake after the 30 min crash inhibit"

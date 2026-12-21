@@ -115,6 +115,7 @@ PIN_LED_WHITE, PIN_LED_RING = 44, 45
 
 POWER_BOOT_HOLD_MS = 120 * 1000
 POWER_SLEEPNOW_GRACE_MS = 10 * 1000
+POWER_CRASH_INHIBIT_MS = 30 * 60 * 1000   # power.c: no automatic sleep this long after a crash boot (0.32.1)
 POWER_KEEPALIVE_MIN = 360
 POWER_IDLE_MIN_S = 20
 POWER_SNAP_MAX_MIN = 1440
@@ -147,6 +148,7 @@ RESET_REASONS = {               # bk_idk include/components/system.h
 }
 # rescue.c: reset reasons that count as a crash, and what rescue mode still accepts
 CRASH_REASONS = {"watchdog", "nmi-wdt", "crash-assert"}
+POWER_CRASH_REASONS = CRASH_REASONS - {"nmi-wdt"}   # power.c's own list has no NMI_WDT
 RESCUE_AFTER = 3
 RESCUE_HEALTHY_MS = 90_000
 RESCUE_CMDS = ("rescue", "ota", "reboot", "wifi", "hook", "tok")
@@ -591,7 +593,7 @@ class Device:
         self.got_ip = False
         self.state = "booting"
         self.ring_count = self.motion_count = 0
-        self.last_ring_ms = self.last_ring_report_ms = -10 ** 9
+        self.last_ring_ms = self.last_ring_report_ms = -10 ** 9   # net.c 0.32.1: the first press after boot is always reported
         self.last_motion_ms = 0
         self.pend_boot = self.pend_ring = self.pend_motion = self.pend_test = self.pend_fx = False
         self.wake_pending = bool(wake_reason)
@@ -879,9 +881,8 @@ class Device:
     def rescue_clear(self) -> None:
         self.rescue_crashes = 0
         self.store.kv_set("db_crashes", "0")
-        if self.rescue_forced:
-            self.rescue_forced = False
-            self.store.kv_set("db_rescue", "0")
+        self.rescue_forced = False             # always (0.32.1): `rescue on` sets only the KV flag
+        self.store.kv_set("db_rescue", "0")
 
     def report_rescue(self) -> int:
         body = '{"event":"rescue","fw":"%s","ip":"%s","crashes":%u,"reset_reason":%u,"forced":%u}' % (
@@ -1222,13 +1223,16 @@ class Device:
             self.sleep_at_ms = 0
             self.enter_sleep("sleepnow")
             return
-        if not self.pwr_sleep or self.uptime_ms() < POWER_BOOT_HOLD_MS:
+        if not self.pwr_sleep or self.uptime_ms() < POWER_BOOT_HOLD_MS or self.sleep_inhibited():
             return
         if self.usb and not self.pwr_force:
             return
         if self.busy() or (now - self.last_activity_ms) // 1000 < self.pwr_idle_s:
             return
         self.enter_sleep("idle %u s" % ((now - self.last_activity_ms) // 1000))
+
+    def sleep_inhibited(self) -> bool:
+        return self.boot_reason in POWER_CRASH_REASONS and self.uptime_ms() < POWER_CRASH_INHIBIT_MS
 
     def enter_sleep(self, why: str) -> None:
         if self.sleeping:
@@ -1625,12 +1629,13 @@ class Device:
             hold = (POWER_BOOT_HOLD_MS - self.uptime_ms()) // 1000 if self.uptime_ms() < POWER_BOOT_HOLD_MS else 0
             nxt, why = self.wake_interval()
             r.add("[pwr] batt %u mV %u%% (adc%u %u mV x%u.%02u) usb %d chg %d | sleep %s force %s idle %u s wake_pir %s%s snap_min %u"
-                  " | sched %s -> next %u min (%s) | up %u s hold %u s idle %u s busy %d%s | boot %s%s%s\r\n" % (
+                  " | sched %s -> next %u min (%s) | up %u s hold %u s idle %u s busy %d%s%s | boot %s%s%s\r\n" % (
                       mv, self.batt_pct(mv, bool(self.charging)), self.pwr_bchan, adc, self.pwr_bratio // 100, self.pwr_bratio % 100,
                       self.usb, self.charging, "on" if self.pwr_sleep else "off", "on" if self.pwr_force else "off", self.pwr_idle_s,
                       "on" if self.pwr_wake_pir else "off", " (FORCED OFF: battery)" if self.pwr_wake_pir and self.low_batt else "",
                       self.pwr_snap_min, self.sched_str(), nxt, why, self.uptime_ms() // 1000, hold,
-                      (now - self.last_activity_ms) // 1000, int(self.busy()), " sleepnow pending" if self.sleep_at_ms else "",
+                      (now - self.last_activity_ms) // 1000, int(self.busy()),
+                      " INHIBITED crash boot (30 min)" if self.sleep_inhibited() else "", " sleepnow pending" if self.sleep_at_ms else "",
                       self.boot_reason, " wake=" if self.wake_reason else "", self.wake_reason))
             return
         sub = argv[1]

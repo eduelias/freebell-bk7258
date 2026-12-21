@@ -101,10 +101,9 @@ void rescue_clear(void)
 {
 	s_crashes = 0;
 	kv_put_u32(KV_CRASHES, 0);
-	if (s_forced) {
-		s_forced = false;
-		kv_put_u32(KV_RESCUE, 0);
-	}
+	/* always: `rescue on` sets only the KV flag, so `rescue on` + `rescue off` in one boot kept it (0.32.1) */
+	s_forced = false;
+	kv_put_u32(KV_RESCUE, 0);
 }
 
 /* TCP channel filter in rescue mode */
